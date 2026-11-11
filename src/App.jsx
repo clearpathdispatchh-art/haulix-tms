@@ -72,6 +72,7 @@ import InvoicesModule from './components/InvoicesModule';
 import ExportBatchesModule from './components/ExportBatchesModule';   // ✅ NEW
 import EmailSettingsModal from './components/EmailSettingsModal';  // ✅ ADD THIS LINE
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
+import LandingPage from './LandingPage';
 
 // ✅ ADD THIS IMPORT - COST CALCULATION UTILITIES
 import {
@@ -203,7 +204,7 @@ const TAB_CONFIG = {
   loads: { label: 'Loads', roles: ['owner', 'admin', 'dispatcher', 'accounting', 'customer_service'] },
   addressBook: { label: 'Customers', roles: ['owner', 'admin', 'dispatcher', 'customer_service'] },
   billing: { label: 'Billing', roles: ['owner', 'admin', 'accounting'] },
-  invoices: { label: 'Invoices', roles: ['owner', 'admin', 'accounting'] },
+  invoices: { label: 'Invoices', roles: ['owner', 'admin', 'accounting', 'customer_service'] },
   exportBatches: { label: 'Export Batches', roles: ['owner', 'admin', 'accounting'] },   // ✅ NEW
   history: { label: 'History', roles: ['owner', 'admin', 'accounting'] },
   assignment: { label: 'Assignment', roles: ['owner', 'admin', 'dispatcher', 'customer_service'] },
@@ -280,7 +281,11 @@ const calculateCost = (load) => {
   const legs = load.legs || [];
  
   legs.forEach(leg => {
-    if (leg.calculatedCost !== undefined && leg.calculatedCost !== null && leg.calculatedCost !== '') {
+    // ✅ FIX: If it's an Owner Operator, IGNORE calculatedCost and ONLY use driverPay.
+    // This prevents old distance calculations from overriding your fixed $175 rate.
+    if (leg.driverType === 'Owner Operator' || leg.driverType === 'Third-Party Driver') {
+      legCostCents += toCents(leg.driverPay) + toCents(leg.fuelCost) + toCents(leg.detentionPay);
+    } else if (leg.calculatedCost !== undefined && leg.calculatedCost !== null && leg.calculatedCost !== '') {
       legCostCents += toCents(leg.calculatedCost);
     } else {
       legCostCents += toCents(leg.driverPay) + toCents(leg.fuelCost) + toCents(leg.detentionPay);
@@ -394,18 +399,44 @@ const copyToClipboard = async (text) => {
 
 const copyDispatch = async (load, leg, setFeedback) => {
   try {
-    let text = '';
+    // 1. Get locations
+    const pickupLocation = leg?.from || load?.terminal;
+    const dropLocation = leg?.to || load?.delivery;
     
-    // ✅ FALLBACK: Use the leg's data, but if it's empty, fall back to the main Load data
-    const pickupLocation = leg?.from || load?.terminal || 'N/A';
-    const dropLocation = leg?.to || load?.delivery || 'N/A';
+    let warningMessage = "";
 
+    // 2. Check if Pickup Address is missing
+    if (!pickupLocation || pickupLocation.trim() === '' || pickupLocation.trim() === 'N/A') {
+      warningMessage += "⚠️ Pickup Address missing! ";
+    }
+    
+    // 3. Check if Pickup # (Number) is missing
+    if (!load?.pickupNo || String(load.pickupNo).trim() === '' || String(load.pickupNo).trim() === 'N/A') {
+      warningMessage += "⚠️ Pickup # missing! ";
+    }
+
+    // 4. Check if Drop Address is missing
+    if (!dropLocation || dropLocation.trim() === '' || dropLocation.trim() === 'N/A') {
+      warningMessage += "⚠️ Drop Address missing! ";
+    }
+
+    // 5. Set fallbacks for the text
+    const finalPickup = pickupLocation || 'N/A';
+    const finalDrop = dropLocation || 'N/A';
+
+    // 6. Get Notes
+    const dispatchNotes = leg?.notes || load?.notes || '';
+    const notesText = dispatchNotes ? `\nNotes: ${dispatchNotes}\n` : '';
+
+    let text = '';
+
+    // 7. Generate the text
     if (load?.emptyPickupBookingNo) {
       text = `🚛 EXPORT DISPATCH ASSIGNMENT 🚛
 ---------------------------
 *** EMPTY PICKUP REQUIRED ***
 Work Order: ${load.workOrderNo || 'N/A'}
-Booking #: ${load.emptyPickupBookingNo || 'N/A'}
+Booking #: ${load.emptyPickupBookingNo || load.bookingNo || 'N/A'} 
 Line: ${load.shippingLine || 'N/A'}
 Size/Weight: ${(load?.size || 'N/A').replace(' (General)', '')} / ${load?.weight || 'N/A'}
 ERD Date: ${load.erdDate || 'N/A'}
@@ -413,12 +444,11 @@ CutOff Date: ${load.cutoffDate || 'N/A'}
 
 Container: ${load.containerNo || 'TBD'}
 PO #: ${load.poNumber || 'N/A'}
-Ref #: ${load.customerRefNo || 'N/A'}
 Appointment: ${load.appointmentDate || 'TBD'} at ${load.appointmentTime || 'TBD'}
 
-From: ${pickupLocation}
-To: ${dropLocation}
-
+From: ${finalPickup}
+To: ${finalDrop}
+${notesText}
 Driver: ${leg?.driverName || 'TBD'}
 Truck: ${leg?.truckNo || 'TBD'}
 ---------------------------`;
@@ -427,25 +457,40 @@ Truck: ${leg?.truckNo || 'TBD'}
 ---------------------------
 Work Order: ${load?.workOrderNo || 'N/A'}
 Container: ${load?.containerNo || 'TBD'}
+Booking #: ${load?.bookingNo || 'N/A'}
 Line: ${load?.shippingLine || 'N/A'}
 Size/Weight: ${(load?.size || 'N/A').replace(' (General)', '')} / ${load?.weight || 'N/A'}
 PO #: ${load?.poNumber || 'N/A'}
 Pickup #: ${load?.pickupNo || 'N/A'}
-Ref #: ${load?.customerRefNo || 'N/A'}
 Appointment: ${load?.appointmentDate || 'TBD'} at ${load?.appointmentTime || 'TBD'}
 
-From: ${pickupLocation}
-To: ${dropLocation}
-
+From: ${finalPickup}
+To: ${finalDrop}
+${notesText}
 Driver: ${leg?.driverName || 'TBD'}
 Truck: ${leg?.truckNo || 'TBD'}
 ---------------------------`;
     }
+    
+    // 8. Copy to clipboard
     const success = await copyToClipboard(text);
-    if(setFeedback) setFeedback(success ? "Dispatch Copied!" : "Copy failed");
+    
+    // 9. Show Feedback
+    if (setFeedback) {
+      if (success) {
+        if (warningMessage) {
+          setFeedback(`❌ ${warningMessage} (Copied anyway)`);
+        } else {
+          setFeedback("✅ Dispatch Copied!");
+        }
+      } else {
+        setFeedback("❌ Copy failed");
+      }
+    }
+    
   } catch (error) {
     console.error("Error formatting dispatch text:", error);
-    if (setFeedback) setFeedback("Error copying dispatch");
+    if (setFeedback) setFeedback("❌ Error copying dispatch");
   }
 };
 
@@ -761,10 +806,10 @@ export const downloadPOD = (load, leg, setFeedback, companyName, companyDetails 
     }
     const currencySymbol = load?.currency === 'USD' ? 'US$' : 'C$';
     const currentDate = new Date().toISOString().split('T')[0];
-    const originName = leg?.from?.split(' - ')[0] || 'N/A';
-    const originAddr = leg?.from || 'Address provided separately';
-    const destName = leg?.to?.split(' - ')[0] || 'N/A';
-    const destAddr = leg?.to || 'Address provided separately';
+        const originName = leg?.from?.split(' - ')[0] || load.terminal?.split(' - ')[0] || 'N/A';
+        const originAddr = leg?.from || load.terminal || 'Address provided separately';
+        const destName = leg?.to?.split(' - ')[0] || load.delivery?.split(' - ')[0] || 'N/A';
+        const destAddr = leg?.to || load.delivery || 'Address provided separately';
     
     const fullCompanyAddress = [
       companyDetails?.address,
@@ -806,6 +851,7 @@ export const downloadPOD = (load, leg, setFeedback, companyName, companyDetails 
           .text-blue-label { color: #2563eb; }
           .text-green-label { color: #16a34a; }
           .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; } /* ✅ REDUCED gap */
+          .grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
           .meta-table { width: auto; margin-left: auto; border-collapse: collapse; }
           .meta-table td { padding: 2px 6px; font-size: 10px; } /* ✅ REDUCED padding */
           .meta-table .label { font-weight: 800; text-align: right; text-transform: uppercase; color: #4b5563; }
@@ -835,23 +881,23 @@ export const downloadPOD = (load, leg, setFeedback, companyName, companyDetails 
           </div>
         </div>
         <div class="divider"></div>
-        <div class="flex gap-4 mb-8">
+                <div class="flex gap-4 mb-8">
           <div class="w-1-2">
             <div class="section-title">CUSTOMER</div>
-            <div class="card" style="min-height: 80px;"> <!-- ✅ CHANGED height to min-height -->
+                        <div class="card" style="height: 100%; min-height: 80px;">
               <div class="font-black text-base mb-1">${sanitizeInput(load.customerName || 'N/A')}</div>
               <div class="text-sm text-dark">${sanitizeInput(load.customerAddress || 'Address on file')}</div>
-              <div class="text-sm text-dark mt-1">${sanitizeInput(load.customerEmail || load.customerPhone || '')}</div>
             </div>
           </div>
           <div class="w-1-2">
             <div class="section-title">SHIPMENT DETAILS</div>
-            <div class="grid-2">
+                          <div class="grid-3">
               <div class="card"><div class="text-xs text-dark mb-1">CONTAINER</div><div class="font-black text-sm">${sanitizeInput(load.containerNo || 'N/A')}</div></div>
               <div class="card"><div class="text-xs text-dark mb-1">SIZE / TYPE</div><div class="font-black text-sm">${sanitizeInput(load.size || 'N/A')}</div></div>
               <div class="card"><div class="text-xs text-dark mb-1">WEIGHT</div><div class="font-black text-sm">${sanitizeInput(load.weight || 'N/A')}</div></div>
               <div class="card"><div class="text-xs text-dark mb-1">LINE</div><div class="font-black text-sm">${sanitizeInput(load.shippingLine || 'NON')}</div></div>
-            </div>
+              <div class="card"><div class="text-xs text-dark mb-1">PICKUP #</div><div class="font-black text-sm">${sanitizeInput(load.pickupNo || 'N/A')}</div></div>
+                        </div>
           </div>
         </div>
         <div class="section-title">ROUTING INSTRUCTIONS</div>
@@ -1371,6 +1417,66 @@ const LocationSelector = ({ userLocations, currentLocation, onLocationChange, da
           <option key={loc.id} value={loc.id}>{loc.name}</option>
         ))}
       </select>
+    </div>
+  );
+};
+
+const AuditHistoryModal = ({ isOpen, onClose, auditLog }) => {
+  if (!isOpen) return null;
+  return (
+    <div className="fixed inset-0 z-[300] flex items-center justify-center p-4">
+      <div className="absolute inset-0 bg-slate-900/70 backdrop-blur-sm" onClick={onClose}></div>
+      <div className="bg-white w-full max-w-lg rounded-[24px] shadow-2xl relative z-10 overflow-hidden flex flex-col max-h-[85vh] animate-in zoom-in-95 duration-200">
+        <div className="p-5 border-b border-slate-100 flex justify-between items-center bg-slate-50/50">
+          <div className="flex items-center gap-2">
+            <History className="w-5 h-5 text-blue-600" />
+            <h3 className="font-black text-slate-900 text-lg">Load Edit History</h3>
+          </div>
+          <button onClick={onClose} className="p-2 hover:bg-slate-200 rounded-lg transition-colors"><X className="w-5 h-5" /></button>
+        </div>
+        
+        <div className="p-6 overflow-y-auto space-y-4">
+          {(!auditLog || auditLog.length === 0) ? (
+            <p className="text-center text-slate-400 font-bold italic py-8">No history recorded yet.</p>
+          ) : (
+            [...auditLog].reverse().map((entry, idx) => (
+              <div key={idx} className="relative pl-6 pb-5 border-l-2 border-slate-200 last:border-0 last:pb-0">
+                <div className="absolute -left-[9px] top-1 w-4 h-4 rounded-full bg-blue-100 border-2 border-blue-500"></div>
+                <div className="flex justify-between items-start mb-1">
+                  <div className="font-bold text-sm text-slate-800">{entry.action}</div>
+                  <div className="text-[10px] font-bold text-slate-500 bg-slate-100 px-2 py-0.5 rounded-full">
+                    {new Date(entry.timestamp).toLocaleString()}
+                  </div>
+                </div>
+                <div className="text-xs font-bold text-blue-600 mb-2">
+                  By: {entry.user} <span className="text-slate-400 font-normal">({entry.role})</span>
+                </div>
+                
+                {entry.changes && entry.changes.length > 0 && (
+                  <div className="bg-slate-50 rounded-xl p-3 border border-slate-200 text-[11px] space-y-2">
+                    {entry.changes.map((change, cIdx) => (
+                      <div key={cIdx} className="flex flex-col gap-0.5">
+                        <span className="font-black text-slate-600 capitalize">{change.field}:</span>
+                        <div className="flex items-center gap-2">
+                          <span className="text-red-500 line-through truncate max-w-[150px] bg-red-50 px-1 rounded">{String(change.from || 'Empty')}</span>
+                          <ArrowRight className="w-3 h-3 text-slate-400 shrink-0" />
+                          <span className="text-green-600 font-bold truncate max-w-[150px] bg-green-50 px-1 rounded">{String(change.to || 'Empty')}</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+        
+        <div className="p-4 border-t border-slate-100 bg-slate-50 text-right">
+          <button onClick={onClose} className="px-6 py-2 bg-slate-800 text-white rounded-xl font-bold text-sm hover:bg-slate-900 transition-colors shadow-md">
+            Close History
+          </button>
+        </div>
+      </div>
     </div>
   );
 };
@@ -1943,6 +2049,7 @@ const LoadForm = ({
   companyName,
   companyDetails,
   downloadDocument, // ✅ ADD THIS
+  savedOwnerOpRates,
 }) => {
   // ===== DEBUG: LOG BASE PRICES =====
   useEffect(() => {
@@ -1966,6 +2073,7 @@ const LoadForm = ({
   }
 }, [isOpen, initialData]);
   const [editingLegId, setEditingLegId] = useState(null); // ✅ Replaces expandedLegId
+  const [isAuditModalOpen, setIsAuditModalOpen] = useState(false);
   const [isSaving, setIsSaving] = useState(false); // ✅ Prevent double submit
 
   const initializedLoadRef = useRef(null);
@@ -2234,95 +2342,133 @@ const LoadForm = ({
     });
   };
 
+      // ✅ Helper to ignore ALL spaces and punctuation when matching keywords
+  // This is crucial so "Linden, AB" matches "linden" and "OCTS - Calgary" matches "octs"
+  const normalizeForMatch = (str) => (str || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+
   const updateLeg = (id, field, value) => {
-  if (field === 'driverName') {
-    const selectedDriver = savedDrivers.find(d => d.name === value);
-    setFormData(prev => ({
-      ...prev,
-      legs: (prev.legs || []).map(leg => {
-        if (leg.id === id) {
-          const updatedLeg = { ...leg, driverName: sanitizeInput(value) };
-          
-          if (selectedDriver) {
-            updatedLeg.truckNo = selectedDriver.truckNo || '';
-            updatedLeg.payRate = selectedDriver.payRate || 0;
-            updatedLeg.payType = selectedDriver.payType || 'flat';
-            updatedLeg.driverType = selectedDriver.type || 'Company Driver';
-            updatedLeg.fuelEfficiency = selectedDriver.fuelEfficiency || null;
+    if (field === 'driverName') {
+      const selectedDriver = savedDrivers.find(d => d.name === value);
+      setFormData(prev => ({
+        ...prev,
+        legs: (prev.legs || []).map(leg => {
+          if (leg.id === id) {
+            const updatedLeg = { ...leg, driverName: sanitizeInput(value) };
+            
+            if (selectedDriver) {
+              updatedLeg.truckNo = selectedDriver.truckNo || '';
+              updatedLeg.payRate = selectedDriver.payRate || 0;
+              updatedLeg.payType = selectedDriver.payType || 'flat';
+              updatedLeg.driverType = selectedDriver.type || 'Company Driver';
+              updatedLeg.fuelEfficiency = selectedDriver.fuelEfficiency || null;
 
-            // ✅ NEW LOGIC: Owner Operator Location-Based Pricing
-            if (selectedDriver.type === 'Owner Operator') {
-              const destName = (leg.to || '').toLowerCase();
-              const originName = (leg.from || '').toLowerCase();
-              let matchedBasePrice = null;
+                            // ✅ FIXED: Owner Operator Route-Based Pricing (Smart Multi-Match)
+              if (selectedDriver.type === 'Owner Operator') {
+                const originNorm = normalizeForMatch(leg.from);
+                const destNorm = normalizeForMatch(leg.to);
+                let matchedRate = null;
 
-              if (savedBasePrices) {
-                // Try to find a matching base price for the destination or origin
-                matchedBasePrice = savedBasePrices.find(bp => {
-                  const bpLoc = (bp.location || '').toLowerCase();
-                  return bpLoc && (destName.includes(bpLoc) || bpLoc.includes(destName) || originName.includes(bpLoc));
-                });
-              }
+                if (savedOwnerOpRates && savedOwnerOpRates.length > 0) {
+                  // 1. Find ALL rules that match the addresses
+                  const potentialMatches = savedOwnerOpRates.filter(rate => {
+                    const ruleFrom = normalizeForMatch(rate.fromKeyword);
+                    const ruleTo = normalizeForMatch(rate.toKeyword);
+                    return ruleFrom && ruleTo && originNorm.includes(ruleFrom) && destNorm.includes(ruleTo);
+                  });
 
-                            if (matchedBasePrice && matchedBasePrice.price) {
-                updatedLeg.driverPay = matchedBasePrice.price; // Auto-fill with location price (e.g., $350)
+                  // 2. Pick the MOST SPECIFIC match (the one with the longest combined keywords)
+                  // E.g., "OCTS CALGARY" will beat just "CALGARY"
+                  if (potentialMatches.length > 0) {
+                    potentialMatches.sort((a, b) => {
+                      const lenA = normalizeForMatch(a.fromKeyword).length + normalizeForMatch(a.toKeyword).length;
+                      const lenB = normalizeForMatch(b.fromKeyword).length + normalizeForMatch(b.toKeyword).length;
+                      return lenB - lenA;
+                    });
+                    matchedRate = potentialMatches[0];
+                  }
+                }
+
+                if (matchedRate) {
+                  updatedLeg.driverPay = matchedRate.rate; 
+                } else {
+                  updatedLeg.driverPay = selectedDriver.payRate || 0; 
+                }
+
+                // ✅ FIX: Wipe out old distance calculations so they don't corrupt the final cost
+                updatedLeg.calculatedCost = "";
+                updatedLeg.costBreakdown = null;
+                updatedLeg.fuelCost = "";
+                updatedLeg.totalHours = "";
+                updatedLeg.totalDistance = "";
+              } else if (selectedDriver.type === 'Third-Party Driver') {
+                updatedLeg.driverPay = selectedDriver.payRate || 0;
               } else {
-                updatedLeg.driverPay = selectedDriver.payRate || 0; // Fallback to default ($100)
-              }
-            } else if (selectedDriver.type === 'Third-Party Driver') {
-              // ✅ NEW: Set base cost to their default flat rate (e.g. $300)
-              updatedLeg.driverPay = selectedDriver.payRate || 0;
-            } else {
-              // Company Driver logic
-              const calculated = calculateLegCost(updatedLeg, leg.totalDistance || 0, leg.totalHours || 0);
-              if (calculated) {
-                updatedLeg.driverPay = calculated.driverWage;
-                updatedLeg.fuelCost = calculated.fuelCost;
-                updatedLeg.calculatedCost = calculated.total;
-                updatedLeg.costBreakdown = calculated.breakdown;
+                const calculated = calculateLegCost(updatedLeg, leg.totalDistance || 0, leg.totalHours || 0);
+                if (calculated) {
+                  updatedLeg.driverPay = calculated.driverWage;
+                  updatedLeg.fuelCost = calculated.fuelCost;
+                  updatedLeg.calculatedCost = calculated.total;
+                  updatedLeg.costBreakdown = calculated.breakdown;
+                }
               }
             }
+            return updatedLeg;
           }
-          return updatedLeg;
-        }
-        return leg;
-      })
-    }));
-  } else {
-    setFormData(prev => ({
-      ...prev,
-      legs: (prev.legs || []).map(leg => {
-        if (leg.id === id) {
-          const updatedLeg = { ...leg, [field]: sanitizeInput(value) };
-          
-          // ✅ NEW LOGIC: If the address changes, re-check the Owner Operator price
-          if (['from', 'to'].includes(field) && updatedLeg.driverType === 'Owner Operator') {
-             const destName = (updatedLeg.to || '').toLowerCase();
-             const originName = (updatedLeg.from || '').toLowerCase();
-             let matched = null;
-             if (savedBasePrices) {
-               matched = savedBasePrices.find(bp => {
-                 const bpLoc = (bp.location || '').toLowerCase();
-                 return bpLoc && (destName.includes(bpLoc) || bpLoc.includes(destName) || originName.includes(bpLoc));
-               });
-             }
-             if (matched && matched.price) updatedLeg.driverPay = matched.price;
-          } else if (['totalDistance', 'totalHours', 'fuelPrice'].includes(field) && updatedLeg.driverType === 'Company Driver') {
-             const calculated = calculateLegCost(updatedLeg, updatedLeg.totalDistance || 0, updatedLeg.totalHours || 0);
-             if (calculated && updatedLeg.driverType && updatedLeg.driverType !== 'Not Set') {
-               updatedLeg.driverPay = calculated.driverWage;
-               updatedLeg.fuelCost = calculated.fuelCost;
-               updatedLeg.calculatedCost = calculated.total;
-               updatedLeg.costBreakdown = calculated.breakdown;
-             }
+          return leg;
+        })
+      }));
+    } else {
+      setFormData(prev => ({
+        ...prev,
+        legs: (prev.legs || []).map(leg => {
+          if (leg.id === id) {
+            const updatedLeg = { ...leg, [field]: sanitizeInput(value) };
+            
+                        // ✅ FIXED: Re-check price when address changes
+            if (['from', 'to'].includes(field) && updatedLeg.driverType === 'Owner Operator') {
+               const originNorm = normalizeForMatch(updatedLeg.from);
+               const destNorm = normalizeForMatch(updatedLeg.to);
+               let matchedRate = null;
+               
+               if (savedOwnerOpRates && savedOwnerOpRates.length > 0) {
+                 const potentialMatches = savedOwnerOpRates.filter(rate => {
+                   const ruleFrom = normalizeForMatch(rate.fromKeyword);
+                   const ruleTo = normalizeForMatch(rate.toKeyword);
+                   return ruleFrom && ruleTo && originNorm.includes(ruleFrom) && destNorm.includes(ruleTo);
+                 });
+
+                 if (potentialMatches.length > 0) {
+                   potentialMatches.sort((a, b) => {
+                     const lenA = normalizeForMatch(a.fromKeyword).length + normalizeForMatch(a.toKeyword).length;
+                     const lenB = normalizeForMatch(b.fromKeyword).length + normalizeForMatch(b.toKeyword).length;
+                     return lenB - lenA;
+                   });
+                   matchedRate = potentialMatches[0];
+                 }
+               }
+               
+               if (matchedRate) {
+                 updatedLeg.driverPay = matchedRate.rate;
+               } else {
+                 const driver = savedDrivers.find(d => d.name === updatedLeg.driverName);
+                 updatedLeg.driverPay = driver?.payRate || 0;
+               }
+            } else if (['totalDistance', 'totalHours', 'fuelPrice'].includes(field) && updatedLeg.driverType === 'Company Driver') {
+               const calculated = calculateLegCost(updatedLeg, updatedLeg.totalDistance || 0, updatedLeg.totalHours || 0);
+               if (calculated && updatedLeg.driverType && updatedLeg.driverType !== 'Not Set') {
+                 updatedLeg.driverPay = calculated.driverWage;
+                 updatedLeg.fuelCost = calculated.fuelCost;
+                 updatedLeg.calculatedCost = calculated.total;
+                 updatedLeg.costBreakdown = calculated.breakdown;
+               }
+            }
+            return updatedLeg;
           }
-          return updatedLeg;
-        }
-        return leg;
-      })
-    }));
-  }
-};
+          return leg;
+        })
+      }));
+    }
+  };
 
   const updateMultipleLegFields = (legId, updates) => {
     setFormData(prev => ({
@@ -2452,19 +2598,24 @@ const LoadForm = ({
             roadBreakdown: routeData.roadBreakdown,
           });
           saveRouteToCache(from, to, routeData);
-          const updatedLeg = { ...leg, ...routeData };
-          const calculatedCost = calculateLegCost(
-            updatedLeg,
-            routeData.distanceKm,
-            parseFloat(routeData.timeHours)
-          );
-          if (calculatedCost) {
-            updateMultipleLegFields(legId, {
-              driverPay: calculatedCost.driverWage,
-              fuelCost: calculatedCost.fuelCost,
-              calculatedCost: calculatedCost.total,
-              costBreakdown: calculatedCost.breakdown,
-            });
+                    const updatedLeg = { ...leg, ...routeData };
+          
+          // ✅ FIX: Only auto-calculate costs for Company Drivers. 
+          // Owner Ops have fixed rates and should not be overwritten by distance math.
+          if (leg.driverType !== 'Owner Operator' && leg.driverType !== 'Third-Party Driver') {
+            const calculatedCost = calculateLegCost(
+              updatedLeg,
+              routeData.distanceKm,
+              parseFloat(routeData.timeHours)
+            );
+            if (calculatedCost) {
+              updateMultipleLegFields(legId, {
+                driverPay: calculatedCost.driverWage,
+                fuelCost: calculatedCost.fuelCost,
+                calculatedCost: calculatedCost.total,
+                costBreakdown: calculatedCost.breakdown,
+              });
+            }
           }
           setFeedback?.(`✅ Route calculated: ${routeData.distanceKm} km (${routeData.source})`);
         } else {
@@ -2773,6 +2924,15 @@ const LoadForm = ({
             )}
           </h2>
                     <div className="flex items-center gap-3">
+
+                                  <button
+              type="button"
+              onClick={() => setIsAuditModalOpen(true)}
+              className="flex items-center gap-1.5 bg-slate-100 text-slate-700 hover:bg-slate-200 px-3 py-1.5 rounded-lg font-bold text-xs transition-colors border border-slate-300 shadow-sm"
+              title="View Edit History"
+            >
+              <History className="w-3.5 h-3.5" /> History
+            </button>
             
                         {/* ✅ ALWAYS SHOW GENERATE POD BUTTON */}
                         <button
@@ -2787,9 +2947,22 @@ const LoadForm = ({
                 };
                 
                 // ✅ FIX: Find the delivery leg instead of hardcoding the first leg
-                const deliveryLeg = formData.legs?.find(l => l.legType === 'delivery' || l.legType === 'drop') || formData.legs?.[formData.legs.length - 1];
+                                // ✅ SMART FIX: Find the delivery leg, ignoring prepulls and returns
+                let deliveryLeg = formData.legs?.find(l => 
+                  (l.legType && l.legType.toLowerCase() === 'delivery') || 
+                  (l.legType && l.legType.toLowerCase() === 'drop')
+                );
                 
-                downloadPOD(formData, deliveryLeg, setFeedback, companyName || 'Company', effectiveDetails, null);
+                // If no explicit delivery leg is tagged, look for the one that goes to the customer address
+                if (!deliveryLeg) {
+                  deliveryLeg = formData.legs?.find(l => 
+                    l.to && formData.delivery && l.to.toLowerCase().includes(formData.delivery.toLowerCase().split(' - ')[0])
+                  );
+                }
+                
+                // Do NOT default to the first leg (which could be a prepull). 
+                // If no delivery leg is found, pass null so it uses the main Load Form fields.
+                                downloadPOD(formData, deliveryLeg || null, setFeedback, companyName || 'Company', effectiveDetails, null);
               }}
               className="flex items-center gap-1.5 bg-blue-50 text-blue-700 hover:bg-blue-100 px-3 py-1.5 rounded-lg font-bold text-xs transition-colors border border-blue-200 shadow-sm"
               title="Generate & Download POD from form data"
@@ -2882,17 +3055,16 @@ const LoadForm = ({
                     {companyTerminals?.map((t, i) => (<option key={t.id || i} value={t.name + (t.code ? ` (${t.code})` : '') + ' - ' + t.address}></option>))}
                   </datalist>
                 </div>
-                {dataSharingMode === 'separate' && userAccessibleLocations?.length > 0 ? (
-                  <div>
-                    <label className="text-[11px] font-black text-slate-700 uppercase block mb-1.5">Location</label>
-                    <select name="locationId" value={formData.locationId || currentLocation || ''} onChange={handleChange} className="w-full px-3 py-2 bg-white border-2 border-slate-300 rounded-xl font-bold text-sm text-slate-900 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 transition-all">
-                      {userAccessibleLocations.map(locId => {
-                        const loc = companyLocations?.find(l => l.id === locId);
-                        return loc ? (<option key={loc.id} value={loc.id}>{loc.name}</option>) : null;
-                      })}
-                    </select>
-                  </div>
-                ) : <div></div>}
+                                <div>
+                  <label className="text-[11px] font-black text-slate-700 uppercase block mb-1.5">Representative</label>
+                  <input
+                    type="text"
+                    disabled
+                    value={initialData?.createdBy || userEmail || 'Current User'}
+                    className="w-full px-3 py-2 bg-slate-100 border-2 border-slate-200 rounded-xl font-bold text-sm text-slate-500 outline-none cursor-not-allowed"
+                    title="This load was created by this representative"
+                  />
+                </div>
               </div>
 
               {/* Row 2: Shipment Identity */}
@@ -3080,7 +3252,18 @@ const LoadForm = ({
 
                 </div>
               </div>
+                            {/* ✅ MOVED: NOTES SECTION */}
+              <div className="bg-purple-50 p-4 rounded-xl border-2 border-purple-200 shadow-sm mt-4">
+                <div className="flex justify-between items-center mb-2">
+                  <h3 className="font-black text-xs uppercase tracking-widest flex items-center gap-1.5 text-slate-800"><MessageSquare className="w-4 h-4 text-purple-600" /> Notes & Instructions</h3>
+                  <button type="button" onClick={handleSmartNotes} disabled={generatingNotes} className="flex items-center gap-1.5 px-3 py-1.5 bg-purple-100 text-purple-800 rounded-lg text-[10px] font-black uppercase hover:bg-purple-200 transition-colors">
+                    {generatingNotes ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />} Generate
+                  </button>
+                </div>
+                <textarea name="notes" value={formData.notes} onChange={handleChange} className="w-full p-3 bg-white border-2 border-slate-300 rounded-xl text-sm font-medium min-h-[80px] outline-none focus:border-purple-500" placeholder="Driver instructions..." />
+              </div>
             </div>
+            
           )}
 
           {/* ===== PAGE 3: DISPATCH & LEGS ===== */}
@@ -3390,16 +3573,6 @@ const LoadForm = ({
                 )}
               </div>
 
-              {/* Notes */}
-              <div>
-                <div className="flex justify-between items-center mb-2">
-                  <h3 className="font-black text-xs uppercase tracking-widest flex items-center gap-1.5 text-slate-800"><MessageSquare className="w-4 h-4 text-purple-600" /> Notes</h3>
-                  <button type="button" onClick={handleSmartNotes} disabled={generatingNotes} className="flex items-center gap-1.5 px-3 py-1.5 bg-purple-100 text-purple-800 rounded-lg text-[10px] font-black uppercase hover:bg-purple-200 transition-colors">
-                    {generatingNotes ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />} Generate
-                  </button>
-                </div>
-                <textarea name="notes" value={formData.notes} onChange={handleChange} className="w-full p-3 bg-white border-2 border-slate-300 rounded-xl text-sm font-medium min-h-[80px] outline-none focus:border-purple-500" placeholder="Driver instructions..." />
-              </div>
             </div>
           )}
 
@@ -3619,8 +3792,15 @@ const LoadForm = ({
               )}
             </div>
           </div>
-        </form>
+                </form>
       </div>
+      
+      {/* ✅ ADDED AUDIT MODAL HERE */}
+      <AuditHistoryModal 
+        isOpen={isAuditModalOpen} 
+        onClose={() => setIsAuditModalOpen(false)} 
+        auditLog={formData.auditLog || []} 
+      />
     </div>
   );
 };
@@ -4156,7 +4336,14 @@ const AddressBook = ({
   companyId,
   setFeedback,
   isAdmin,
-  isDispatcher
+  isDispatcher,
+  savedOwnerOpRates,       // ✅ ADD THIS
+  onDeleteOwnerOpRate,     // ✅ ADD THIS
+  newOwnerOpRate,          // ✅ ADD THIS
+  setNewOwnerOpRate,       // ✅ ADD THIS
+  onAddOwnerOpRate,
+  onImportOwnerOpRates,
+  onUpdateOwnerOpRate, // ✅ ADD THIS
 }) => {
   // ===== STATE FOR TAB SELECTION =====
   const [activeDatabaseTab, setActiveDatabaseTab] = useState('customers');
@@ -4235,6 +4422,10 @@ const AddressBook = ({
   });
 
   const [showDriverEditModal, setShowDriverEditModal] = useState(false);
+    const [showOwnerOpRateEditModal, setShowOwnerOpRateEditModal] = useState(false);
+  const [ownerOpRateEditFormData, setOwnerOpRateEditFormData] = useState({
+    id: '', fromKeyword: '', toKeyword: '', rate: '', notes: ''
+  });
   const [driverEditFormData, setDriverEditFormData] = useState({
     id: '',
     name: '',
@@ -4376,6 +4567,26 @@ const AddressBook = ({
     await onUpdateLocation(locationEditFormData.id, locationEditFormData);
     setShowLocationEditModal(false);
   };
+    const openOwnerOpRateEditModal = (rate) => {
+    setOwnerOpRateEditFormData({
+      id: rate.id,
+      fromKeyword: rate.fromKeyword || '',
+      toKeyword: rate.toKeyword || '',
+      rate: rate.rate || '',
+      notes: rate.notes || ''
+    });
+    setShowOwnerOpRateEditModal(true);
+  };
+
+  const handleOwnerOpRateEditSubmit = async (e) => {
+    e.preventDefault();
+    if (!ownerOpRateEditFormData.fromKeyword.trim() || !ownerOpRateEditFormData.toKeyword.trim()) {
+      alert('From and To keywords are required');
+      return;
+    }
+    await onUpdateOwnerOpRate(ownerOpRateEditFormData.id, ownerOpRateEditFormData);
+    setShowOwnerOpRateEditModal(false);
+  };
 
   const handleDriverEditSubmit = async (e) => {
     e.preventDefault();
@@ -4477,6 +4688,19 @@ const AddressBook = ({
           <Anchor className="w-5 h-5" />
           Terminals
           <span className="text-xs opacity-75">({savedTerminals?.length || 0})</span>
+        </button>
+        {/* ✅ NEW: OWNER OP RATES BUTTON */}
+        <button
+          onClick={() => setActiveDatabaseTab('ownerOpRates')}
+          className={`flex-1 py-3 rounded-xl font-bold text-sm transition-all flex items-center justify-center gap-2 ${
+            activeDatabaseTab === 'ownerOpRates'
+              ? 'bg-purple-600 text-white shadow-lg shadow-purple-200'
+              : 'bg-slate-50 text-slate-600 hover:bg-slate-100'
+          }`}
+        >
+          <Truck className="w-5 h-5" />
+          Owner Op Rates
+          <span className="text-xs opacity-75">({savedOwnerOpRates?.length || 0})</span>
         </button>
 
         {/* ✅ NEW: BASE PRICES BUTTON */}
@@ -6250,6 +6474,118 @@ const AddressBook = ({
   );
 })()}
 
+      {/* ===== OWNER OPERATOR RATES TAB ===== */}
+      {activeDatabaseTab === 'ownerOpRates' && (() => {
+        const sortedRates = [...(savedOwnerOpRates || [])].sort((a, b) => a.fromKeyword.localeCompare(b.fromKeyword));
+        
+                return (
+          <div className="space-y-4">
+            {/* ✅ NEW: Upload Button Header */}
+            <div className="flex justify-end">
+              <button
+                onClick={() => document.getElementById('ownerOpExcelUpload').click()}
+                className="px-4 py-2 bg-green-600 text-white rounded-xl font-bold text-sm hover:bg-green-700 transition-colors flex items-center gap-2 shadow-sm"
+              >
+                <Upload className="w-4 h-4" />
+                Upload Excel
+              </button>
+              <input
+                type="file"
+                id="ownerOpExcelUpload"
+                accept=".xlsx,.xls,.csv"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files[0];
+                  if (!file) return;
+                  if (onImportOwnerOpRates) {
+                    onImportOwnerOpRates(file);
+                  } else {
+                    setFeedback("❌ Import function not available");
+                  }
+                  e.target.value = '';
+                }}
+              />
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
+              {/* LEFT: Add Rate */}
+              <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-6">
+                <h3 className="font-bold flex items-center gap-2 text-slate-700 mb-4">
+                  <Truck className="text-purple-600 w-5 h-5" /> Add Owner Op Route Rate
+                </h3>
+                                <p className="text-[10px] text-slate-500 mb-4 bg-purple-50 p-3 rounded-lg border border-purple-100">
+                  <strong>How it works:</strong> Enter a short, unique keyword for the Origin and Destination. The system intelligently scans the full pickup and drop addresses for these keywords to apply the correct rate automatically.
+                  <br/><br/>
+                  <strong>Example 1:</strong> If you want $110 for any Airdrie pickup to any Yard, enter <em>From: "AIRDRIE"</em>, <em>To: "YARD"</em>.<br/>
+                  <strong>Example 2:</strong> If you want $175 for an OCTS pickup to Linden, enter <em>From: "OCTS"</em>, <em>To: "LINDEN"</em>.
+                </p>
+                
+                <form onSubmit={(e) => { e.preventDefault(); onAddOwnerOpRate && onAddOwnerOpRate(e); }} className="space-y-3">
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="text-[10px] font-black text-slate-400 uppercase block mb-1">From Keyword *</label>
+                      <input required className="w-full p-3 border rounded-xl text-sm font-bold" placeholder="e.g. CN, CP, Yard" value={newOwnerOpRate?.fromKeyword || ''} onChange={e => setNewOwnerOpRate && setNewOwnerOpRate({...newOwnerOpRate, fromKeyword: e.target.value})} />
+                    </div>
+                    <div>
+                      <label className="text-[10px] font-black text-slate-400 uppercase block mb-1">To Keyword *</label>
+                      <input required className="w-full p-3 border rounded-xl text-sm font-bold" placeholder="e.g. Calgary, Airdrie, Balzac" value={newOwnerOpRate?.toKeyword || ''} onChange={e => setNewOwnerOpRate && setNewOwnerOpRate({...newOwnerOpRate, toKeyword: e.target.value})} />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="text-[10px] font-black text-slate-400 uppercase block mb-1">Rate ($) *</label>
+                    <input required type="number" step="0.01" className="w-full p-3 border rounded-xl text-sm font-bold" placeholder="100.00" value={newOwnerOpRate?.rate || ''} onChange={e => setNewOwnerOpRate && setNewOwnerOpRate({...newOwnerOpRate, rate: e.target.value})} />
+                  </div>
+                  <div>
+                    <label className="text-[10px] font-black text-slate-400 uppercase block mb-1">Notes (Optional)</label>
+                    <input className="w-full p-3 border rounded-xl text-sm" placeholder="e.g. Local delivery, Stop off" value={newOwnerOpRate?.notes || ''} onChange={e => setNewOwnerOpRate && setNewOwnerOpRate({...newOwnerOpRate, notes: e.target.value})} />
+                  </div>
+                  <button type="submit" className="w-full py-3 bg-purple-600 text-white rounded-xl font-bold text-sm uppercase tracking-widest hover:bg-purple-700 transition-colors">Save Rate Rule</button>
+                </form>
+              </div>
+
+              {/* RIGHT: List Rates */}
+              <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-6">
+                <div className="flex items-center justify-between mb-4">
+                  <h3 className="font-bold flex items-center gap-2 text-slate-700">
+                    <Truck className="text-purple-600 w-5 h-5" /> Route Rates Matrix
+                  </h3>
+                </div>
+                
+                <div className="space-y-2 max-h-[500px] overflow-y-auto pr-2">
+                  {sortedRates.length === 0 ? (
+                    <div className="text-center py-8 text-slate-400 font-bold italic text-sm">
+                      No Owner Op rates configured yet. Add one on the left or Upload Excel.
+                    </div>
+                  ) : (
+                    sortedRates.map((r) => (
+                      <div key={r.id} className="flex justify-between items-center p-3 rounded-xl text-sm font-bold border bg-slate-50 border-slate-100 hover:bg-slate-100 text-slate-600">
+                        <div className="flex flex-col flex-1 min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="bg-slate-200 text-slate-600 px-2 py-0.5 rounded text-[10px] uppercase truncate">{r.fromKeyword}</span>
+                            <ArrowRight className="w-3.5 h-3.5 text-slate-400" />
+                            <span className="bg-slate-200 text-slate-600 px-2 py-0.5 rounded text-[10px] uppercase truncate">{r.toKeyword}</span>
+                          </div>
+                          {r.notes && <span className="text-[10px] text-slate-400 font-normal mt-1">{r.notes}</span>}
+                        </div>
+                        <div className="text-right pl-3">
+                          <span className="text-sm font-black text-green-600">${safeFloat(r.rate).toFixed(2)}</span>
+                        </div>
+                        <button onClick={() => openOwnerOpRateEditModal(r)} className="p-1.5 ml-2 text-blue-500 hover:text-blue-700 hover:bg-blue-50 rounded-lg transition-colors" title="Edit Rate">
+  <Edit3 className="w-3.5 h-3.5" />
+</button>
+                        <button onClick={() => onDeleteOwnerOpRate && onDeleteOwnerOpRate(r.id)} className="p-1.5 ml-2 text-red-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors" title="Delete Rate">
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* ===== EDIT MODALS ===== */}
       {showEditModal && (
         <div className="fixed inset-0 z-[200] flex items-center justify-center p-4">
@@ -6327,6 +6663,48 @@ const AddressBook = ({
               <div className="flex gap-3 pt-4 border-t border-slate-100">
                 <button type="button" onClick={() => setShowLocationEditModal(false)} className="flex-1 py-3 border-2 border-slate-200 rounded-xl font-bold text-slate-500 hover:bg-slate-50 transition-colors">Cancel</button>
                 <button type="submit" className="flex-[2] py-3 bg-red-600 text-white rounded-xl font-bold hover:bg-red-700 transition-colors shadow-lg shadow-red-200">Update Location</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ===== OWNER OP RATE EDIT MODAL ===== */}
+      {showOwnerOpRateEditModal && (
+        <div className="fixed inset-0 z-[200] flex items-center justify-center p-4">
+          <div className="absolute inset-0 bg-slate-900/70 backdrop-blur-sm" onClick={() => setShowOwnerOpRateEditModal(false)}></div>
+          <div className="bg-white w-full max-w-lg rounded-[32px] shadow-2xl relative z-10 overflow-hidden flex flex-col animate-in zoom-in-95 duration-200">
+            <div className="p-6 border-b border-slate-100 flex justify-between items-center bg-slate-50/50">
+              <div className="flex items-center gap-3">
+                <div className="bg-purple-600 p-2 rounded-xl text-white"><Truck className="w-5 h-5" /></div>
+                <div><h2 className="font-black text-slate-900 text-lg">Edit Owner Op Rate</h2><p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Update Route Rate Rule</p></div>
+              </div>
+              <button onClick={() => setShowOwnerOpRateEditModal(false)} className="p-2 hover:bg-slate-200 rounded-lg transition-colors"><X className="w-5 h-5" /></button>
+            </div>
+            
+            <form onSubmit={handleOwnerOpRateEditSubmit} className="p-6 overflow-y-auto space-y-4">
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <label className="text-[10px] font-black text-slate-500 uppercase">From Keyword *</label>
+                  <input required className="w-full p-3 border rounded-xl text-sm font-bold mt-1" value={ownerOpRateEditFormData.fromKeyword} onChange={e => setOwnerOpRateEditFormData({...ownerOpRateEditFormData, fromKeyword: e.target.value})} />
+                </div>
+                <div>
+                  <label className="text-[10px] font-black text-slate-500 uppercase">To Keyword *</label>
+                  <input required className="w-full p-3 border rounded-xl text-sm font-bold mt-1" value={ownerOpRateEditFormData.toKeyword} onChange={e => setOwnerOpRateEditFormData({...ownerOpRateEditFormData, toKeyword: e.target.value})} />
+                </div>
+              </div>
+              <div>
+                <label className="text-[10px] font-black text-slate-500 uppercase">Rate ($) *</label>
+                <input required type="number" step="0.01" className="w-full p-3 border rounded-xl text-sm font-bold mt-1" value={ownerOpRateEditFormData.rate} onChange={e => setOwnerOpRateEditFormData({...ownerOpRateEditFormData, rate: e.target.value})} />
+              </div>
+              <div>
+                <label className="text-[10px] font-black text-slate-500 uppercase">Notes (Optional)</label>
+                <input className="w-full p-3 border rounded-xl text-sm mt-1" value={ownerOpRateEditFormData.notes} onChange={e => setOwnerOpRateEditFormData({...ownerOpRateEditFormData, notes: e.target.value})} />
+              </div>
+              
+              <div className="flex gap-3 pt-4 border-t border-slate-100 mt-6">
+                <button type="button" onClick={() => setShowOwnerOpRateEditModal(false)} className="flex-1 py-3 border-2 border-slate-200 rounded-xl font-bold text-slate-500 hover:bg-slate-50 transition-colors">Cancel</button>
+                <button type="submit" className="flex-[2] py-3 bg-purple-600 text-white rounded-xl font-bold hover:bg-purple-700 transition-colors shadow-lg shadow-purple-200">Update Rate</button>
               </div>
             </form>
           </div>
@@ -6620,25 +6998,62 @@ const DailySummary = ({ loads }) => {
 };
 
 const ProfitDashboard = ({ loads, drivers }) => {
-  const [selectedMonth, setSelectedMonth] = useState(new Date().toISOString().slice(0, 7));
-  const [viewType, setViewType] = useState('overview');
+  // 1. STATE FOR FILTERS AND TABS
+  const [timeFilter, setTimeFilter] = useState('all'); // 'week', 'month', 'all', 'custom'
+  const [viewType, setViewType] = useState('overview'); // 'overview', 'customer', 'truck', 'driver', 'lane'
+  
+  // ✅ NEW: State for Custom Dates
+  const [customStartDate, setCustomStartDate] = useState('');
+  const [customEndDate, setCustomEndDate] = useState('');
   
   const safeLoads = Array.isArray(loads) ? loads : [];
-  
-  const filteredLoads = useMemo(() => {
-    if (viewType === 'overview') return safeLoads;
-    return safeLoads.filter(load => {
-      const date = load.appointmentDate || load.createdAt;
-      if (!date) return false;
-      return date.startsWith(selectedMonth);
-    });
-  }, [safeLoads, viewType, selectedMonth]);
-
   const getLoadTotal = (load) => safeFloat(calculateTotal(load));
   const getLoadCost = (load) => safeFloat(calculateCost(load));
-  
-  const cadLoadsList = safeLoads.filter(l => (l.currency || 'CAD') === 'CAD');
-  const usdLoadsList = safeLoads.filter(l => l.currency === 'USD');
+
+  // ==========================================
+  // 2. TIME FILTERING LOGIC (Week / Month / All / Custom)
+  // ==========================================
+  const filteredLoads = useMemo(() => {
+    if (timeFilter === 'all') return safeLoads;
+
+    // ✅ NEW: Custom Date Logic
+    if (timeFilter === 'custom') {
+      return safeLoads.filter(load => {
+        const dateStr = load.appointmentDate || load.createdAt;
+        if (!dateStr) return false;
+        
+        // Convert to YYYY-MM-DD for easy comparison
+        const loadDate = dateStr.split('T')[0]; 
+        
+        if (customStartDate && loadDate < customStartDate) return false;
+        if (customEndDate && loadDate > customEndDate) return false;
+        
+        return true;
+      });
+    }
+
+    const now = new Date();
+    const startOfWeek = new Date(now.setDate(now.getDate() - now.getDay()));
+    startOfWeek.setHours(0, 0, 0, 0);
+    const currentMonth = now.getMonth();
+    const currentYear = now.getFullYear();
+
+    return safeLoads.filter(load => {
+      const dateStr = load.appointmentDate || load.createdAt;
+      if (!dateStr) return false;
+      const d = new Date(dateStr);
+      
+      if (timeFilter === 'week') return d >= startOfWeek;
+      if (timeFilter === 'month') return d.getMonth() === currentMonth && d.getFullYear() === currentYear;
+      return true;
+    });
+  }, [safeLoads, timeFilter, customStartDate, customEndDate]); // ✅ Added custom dates to dependencies
+
+  // ==========================================
+  // 3. CALCULATE TOTALS
+  // ==========================================
+  const cadLoadsList = filteredLoads.filter(l => (l.currency || 'CAD') === 'CAD');
+  const usdLoadsList = filteredLoads.filter(l => l.currency === 'USD');
   
   const cadRevenue = cadLoadsList.reduce((sum, load) => sum + getLoadTotal(load), 0);
   const cadCost = cadLoadsList.reduce((sum, load) => sum + getLoadCost(load), 0);
@@ -6652,449 +7067,261 @@ const ProfitDashboard = ({ loads, drivers }) => {
   const totalCost = cadCost + usdCost;
   const totalProfit = cadProfit + usdProfit;
   const grossMargin = totalRevenue > 0 ? ((totalProfit / totalRevenue) * 100).toFixed(1) : 0;
- 
-  const usdLoads = usdLoadsList.length;
-  const cadLoads = cadLoadsList.length;
- 
-  useEffect(() => { 
-    if (totalRevenue > 0) { 
-      if (grossMargin > 80) { 
-        console.warn(`⚠️ Unusually high gross margin: ${grossMargin}%. Check if all costs are being tracked correctly.`); 
-      } 
-      if (grossMargin < -20) { 
-        console.warn(`⚠️ Significant loss detected: ${grossMargin}%. Review pricing and costs.`); 
-      } 
-    } 
-  }, [totalRevenue, grossMargin]);
 
-  const customerData = {}; 
-  const laneData = {}; 
-  const truckData = {}; 
-  const driverData = {};
-  
-  safeLoads.forEach(load => { 
-    const rev = getLoadTotal(load); 
-    const cost = getLoadCost(load); 
-    const profit = rev - cost; 
-    const cName = load?.customerName || 'Unknown'; 
-    if (!customerData[cName]) customerData[cName] = { rev: 0, profit: 0 }; 
-    customerData[cName].rev += rev; 
-    customerData[cName].profit += profit; 
-    const legs = getSafeLegs(load); 
-    if (legs.length > 0) { 
-      const from = (legs[0]?.from || 'Unknown Origin').split(' - ')[0]; 
-      const to = (legs[legs.length - 1]?.to || 'Unknown Dest').split(' - ')[0]; 
-      const lane = `${from} → ${to}`; 
-      if (!laneData[lane]) laneData[lane] = { rev: 0, profit: 0 }; 
-      laneData[lane].rev += rev; 
-      laneData[lane].profit += profit; 
-      const trucks = [...new Set(legs.map(l => l?.truckNo).filter(Boolean))]; 
-      if (trucks.length > 0) { 
-        const splitRev = rev / trucks.length; 
-        const splitProfit = profit / trucks.length; 
-        trucks.forEach(t => { 
-          if (!truckData[t]) truckData[t] = { rev: 0, profit: 0 }; 
-          truckData[t].rev += splitRev; 
-          truckData[t].profit += splitProfit; 
-        }); 
-      } 
-      const drivers = [...new Set(legs.map(l => l?.driverName).filter(Boolean))]; 
-      if (drivers.length > 0) { 
-        const splitRev = rev / drivers.length; 
-        const splitProfit = profit / drivers.length; 
-        drivers.forEach(d => { 
-          if (!driverData[d]) driverData[d] = { rev: 0, profit: 0 }; 
-          driverData[d].rev += splitRev; 
-          driverData[d].profit += splitProfit; 
-        }); 
-      } 
-    } 
-  });
-  
-  const topCustomers = Object.entries(customerData).map(([name, data]) => ({ name, ...data })).sort((a, b) => b.rev - a.rev).slice(0, 5);
-  const topLanes = Object.entries(laneData).map(([name, data]) => ({ name, ...data })).sort((a, b) => b.rev - a.rev).slice(0, 5);
-  const topTrucks = Object.entries(truckData).map(([name, data]) => ({ name, ...data })).sort((a, b) => b.rev - a.rev).slice(0, 5);
-  const topDrivers = Object.entries(driverData).map(([name, data]) => ({ name, ...data })).sort((a, b) => b.rev - a.rev).slice(0, 5);
+  // ==========================================
+  // 4. GROUP BY DATA (Customer, Truck, Driver, Lane)
+  // ==========================================
+  const cleanCityName = (address) => {
+    if (!address) return 'Unknown';
+    return address.split(' - ')[0].trim();
+  };
 
-  const months = []; 
-  const d = new Date(); 
-  for (let i = 5; i >= 0; i--) { 
-    const d2 = new Date(d.getFullYear(), d.getMonth() - i, 1); 
-    months.push({ 
-      label: d2.toLocaleString('default', { month: 'short', year: '2-digit' }), 
-      month: d2.getMonth(), 
-      year: d2.getFullYear(), 
-      revenue: 0, 
-      profit: 0 
-    }); 
-  }
-  
-  safeLoads.forEach(load => { 
-    const dateSource = load?.appointmentDate || load?.createdAt || load?.dateAdded; 
-    if (!dateSource) return; 
-    const loadDate = new Date(dateSource); 
-    if (isNaN(loadDate.getTime())) return; 
-    const m = loadDate.getMonth(); 
-    const y = loadDate.getFullYear(); 
-    const monthObj = months.find(x => x.month === m && x.year === y); 
-    if (!monthObj) return; 
-    const revenue = Number(getLoadTotal(load)) || 0; 
-    const cost = Number(getLoadCost(load)) || 0; 
-    const profit = revenue - cost; 
-    monthObj.revenue += revenue; 
-    monthObj.profit += profit; 
-  });
-  
-  const maxRev = Math.max(...months.map(m => m.revenue), 1000);
+  const groupedData = useMemo(() => {
+    const custData = {}; 
+    const truckData = {}; 
+    const driverData = {};
+    const laneData = {};
 
-  const truckProfitData = useMemo(() => {
-    const truckMap = {};
     filteredLoads.forEach(load => {
-      const legs = load.legs || [];
-      const revenue = getLoadTotal(load);
+      const rev = getLoadTotal(load);
       const cost = getLoadCost(load);
-      const profit = revenue - cost;
-      legs.forEach(leg => {
-        const truckNo = leg.truckNo || 'Unknown Truck';
-        if (!truckMap[truckNo]) {
-          truckMap[truckNo] = { revenue: 0, cost: 0, profit: 0, drivers: new Set() };
-        }
-        truckMap[truckNo].revenue += revenue / legs.length;
-        truckMap[truckNo].cost += cost / legs.length;
-        truckMap[truckNo].profit += profit / legs.length;
-        if (leg.driverName) truckMap[truckNo].drivers.add(leg.driverName);
-      });
-    });
-    return Object.entries(truckMap).map(([truck, data]) => ({
-      truck,
-      ...data,
-      drivers: Array.from(data.drivers)
-    })).sort((a, b) => b.profit - a.profit);
-  }, [filteredLoads]);
+      const profit = rev - cost;
+      
+      // --- 1. CUSTOMER DATA ---
+      const cName = load.customerName || 'Unknown Customer';
+      if (!custData[cName]) custData[cName] = { loads: 0, rev: 0, profit: 0 };
+      custData[cName].loads += 1;
+      custData[cName].rev += rev;
+      custData[cName].profit += profit;
 
-  const driverProfitData = useMemo(() => {
-    const driverMap = {};
-    filteredLoads.forEach(load => {
+      // --- 2. TRUCK & DRIVER DATA ---
       const legs = load.legs || [];
-      const revenue = getLoadTotal(load);
-      const cost = getLoadCost(load);
-      const profit = revenue - cost;
-      legs.forEach(leg => {
-        const driverName = leg.driverName || 'Unknown Driver';
-        if (!driverMap[driverName]) {
-          driverMap[driverName] = { 
-            revenue: 0, 
-            cost: 0, 
-            profit: 0, 
-            hours: 0, 
-            truckNo: leg.truckNo || 'Unknown' 
-          };
-        }
-        driverMap[driverName].revenue += revenue / legs.length;
-        driverMap[driverName].cost += cost / legs.length;
-        driverMap[driverName].profit += profit / legs.length;
-        driverMap[driverName].hours += safeFloat(leg.totalHours) || 0;
-        driverMap[driverName].truckNo = leg.truckNo || driverMap[driverName].truckNo;
-      });
-    });
-    return Object.entries(driverMap).map(([driver, data]) => ({
-      driver,
-      ...data
-    })).sort((a, b) => b.profit - a.profit);
-  }, [filteredLoads]);
+      if (legs.length > 0) {
+        const splitRev = rev / legs.length;
+        const splitProfit = profit / legs.length;
 
-  const filteredRevenue = filteredLoads.reduce((sum, l) => sum + getLoadTotal(l), 0);
-  const filteredCost = filteredLoads.reduce((sum, l) => sum + getLoadCost(l), 0);
-  const filteredProfit = filteredRevenue - filteredCost;
+        legs.forEach(leg => {
+          // Truck
+          const truck = leg.truckNo || 'Unassigned Truck';
+          if (!truckData[truck]) truckData[truck] = { rev: 0, profit: 0, drivers: new Set() };
+          truckData[truck].rev += splitRev;
+          truckData[truck].profit += splitProfit;
+          if (leg.driverName) truckData[truck].drivers.add(leg.driverName);
+
+          // Driver
+          const driver = leg.driverName || 'Unassigned Driver';
+          if (!driverData[driver]) driverData[driver] = { rev: 0, profit: 0, hours: 0, truckNo: leg.truckNo || 'N/A' };
+          driverData[driver].rev += splitRev;
+          driverData[driver].profit += splitProfit;
+          driverData[driver].hours += safeFloat(leg.totalHours) || 0;
+          if (leg.truckNo) driverData[driver].truckNo = leg.truckNo;
+        });
+
+        // --- 3. LANE DATA (Smart Fallbacks) ---
+        const firstLeg = legs[0];
+        const lastLeg = legs[legs.length - 1];
+        
+        const fromCity = cleanCityName(firstLeg?.from || load.terminal);
+        const toCity = cleanCityName(lastLeg?.to || load.delivery);
+        
+        let laneName = `${fromCity} → ${toCity}`;
+        if (fromCity === toCity || fromCity === 'Unknown' || toCity === 'Unknown') {
+          laneName = "Local / Roundtrip";
+        }
+
+        if (!laneData[laneName]) laneData[laneName] = { rev: 0, profit: 0, loads: 0 };
+        laneData[laneName].rev += rev;
+        laneData[laneName].profit += profit;
+        laneData[laneName].loads += 1;
+      }
+    });
+
+    return {
+      customers: Object.entries(custData).map(([name, data]) => ({ name, ...data })).sort((a, b) => b.rev - a.rev),
+      trucks: Object.entries(truckData).map(([name, data]) => ({ name, ...data, drivers: Array.from(data.drivers).join(', ') })).sort((a, b) => b.rev - a.rev),
+      drivers: Object.entries(driverData).map(([name, data]) => ({ name, ...data })).sort((a, b) => b.rev - a.rev),
+      lanes: Object.entries(laneData).map(([name, data]) => ({ name, ...data })).sort((a, b) => b.rev - a.rev)
+    };
+  }, [filteredLoads]);
 
   return (
-    <div className="animate-in fade-in space-y-8">
-      <div className="flex justify-between items-center flex-wrap gap-4">
-        <h2 className="text-2xl font-black text-slate-900">Profit Dashboard</h2>
-        <div className="flex items-center gap-4">
-          <div className="flex gap-2 bg-slate-100 p-1 rounded-xl">
-            <button
-              onClick={() => setViewType('overview')}
-              className={`px-4 py-2 rounded-lg font-bold text-sm transition-all ${
-                viewType === 'overview' 
-                  ? 'bg-white shadow-sm text-blue-600' 
-                  : 'text-slate-500 hover:text-slate-700'
-              }`}
-            >
-              <BarChart3 className="w-4 h-4 inline mr-1" />
-              Overview
-            </button>
-            <button
-              onClick={() => setViewType('truck')}
-              className={`px-4 py-2 rounded-lg font-bold text-sm transition-all ${
-                viewType === 'truck' 
-                  ? 'bg-white shadow-sm text-blue-600' 
-                  : 'text-slate-500 hover:text-slate-700'
-              }`}
-            >
-              <Truck className="w-4 h-4 inline mr-1" />
-              By Truck
-            </button>
-            <button
-              onClick={() => setViewType('driver')}
-              className={`px-4 py-2 rounded-lg font-bold text-sm transition-all ${
-                viewType === 'driver' 
-                  ? 'bg-white shadow-sm text-blue-600' 
-                  : 'text-slate-500 hover:text-slate-700'
-              }`}
-            >
-              <User className="w-4 h-4 inline mr-1" />
-              By Driver
-            </button>
+    <div className="animate-in fade-in space-y-6 max-w-[1600px] mx-auto pb-10">
+      
+      {/* HEADER & TIME FILTERS */}
+      <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
+        <div>
+          <h2 className="text-2xl font-black text-slate-900 tracking-tight">Profit Dashboard</h2>
+          <p className="text-sm font-medium text-slate-500 mt-1">Analyze your company's financial performance</p>
+        </div>
+        
+        <div className="flex flex-col items-end gap-2">
+          {/* Filter Buttons */}
+          <div className="flex bg-slate-100 p-1 rounded-xl border border-slate-200">
+            <button onClick={() => setTimeFilter('week')} className={`px-4 py-2 rounded-lg font-bold text-xs transition-all ${timeFilter === 'week' ? 'bg-white shadow-sm text-blue-600' : 'text-slate-500 hover:text-slate-700'}`}>This Week</button>
+            <button onClick={() => setTimeFilter('month')} className={`px-4 py-2 rounded-lg font-bold text-xs transition-all ${timeFilter === 'month' ? 'bg-white shadow-sm text-blue-600' : 'text-slate-500 hover:text-slate-700'}`}>This Month</button>
+            <button onClick={() => setTimeFilter('all')} className={`px-4 py-2 rounded-lg font-bold text-xs transition-all ${timeFilter === 'all' ? 'bg-white shadow-sm text-blue-600' : 'text-slate-500 hover:text-slate-700'}`}>All Time</button>
+            {/* ✅ NEW: Custom Filter Button */}
+            <button onClick={() => setTimeFilter('custom')} className={`px-4 py-2 rounded-lg font-bold text-xs transition-all ${timeFilter === 'custom' ? 'bg-white shadow-sm text-blue-600' : 'text-slate-500 hover:text-slate-700'}`}>Custom</button>
           </div>
-          {viewType !== 'overview' && (
-            <input
-              type="month"
-              value={selectedMonth}
-              onChange={(e) => setSelectedMonth(e.target.value)}
-              className="px-4 py-2 border rounded-xl font-bold text-sm"
-            />
+
+          {/* ✅ NEW: Custom Date Inputs (Only shows when 'Custom' is selected) */}
+          {timeFilter === 'custom' && (
+            <div className="flex items-center gap-2 bg-slate-50 p-1.5 rounded-xl border border-slate-200 animate-in slide-in-from-top-2">
+              <input
+                type="date"
+                value={customStartDate}
+                onChange={(e) => setCustomStartDate(e.target.value)}
+                className="px-2 py-1 rounded-lg text-xs font-bold text-slate-700 outline-none focus:ring-2 focus:ring-blue-500 bg-white border border-slate-200"
+              />
+              <span className="text-xs font-bold text-slate-400">to</span>
+              <input
+                type="date"
+                value={customEndDate}
+                onChange={(e) => setCustomEndDate(e.target.value)}
+                className="px-2 py-1 rounded-lg text-xs font-bold text-slate-700 outline-none focus:ring-2 focus:ring-blue-500 bg-white border border-slate-200"
+              />
+            </div>
           )}
         </div>
       </div>
 
+      {/* TOP TABS */}
+      <div className="flex gap-2 overflow-x-auto pb-2 border-b border-slate-200">
+        {['overview', 'customer', 'truck', 'driver', 'lane'].map(tab => (
+          <button
+            key={tab}
+            onClick={() => setViewType(tab)}
+            className={`px-5 py-2.5 rounded-t-xl font-bold text-sm capitalize transition-all border-b-2 ${
+              viewType === tab ? 'bg-white border-blue-600 text-blue-600 shadow-sm' : 'border-transparent text-slate-500 hover:text-slate-800 hover:bg-slate-100'
+            }`}
+          >
+            {tab === 'customer' ? 'By Customer' : tab === 'truck' ? 'By Truck' : tab === 'driver' ? 'By Driver' : tab === 'lane' ? 'By Lane' : 'Overview'}
+          </button>
+        ))}
+      </div>
+
+      {/* ================= VIEW: OVERVIEW (KPI CARDS ONLY) ================= */}
       {viewType === 'overview' && (
-        <>
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
-            <div className="bg-white p-6 rounded-3xl border border-slate-200 shadow-sm flex items-center gap-4">
-              <div className="w-14 h-14 rounded-2xl bg-purple-50 flex items-center justify-center">
-                <DollarSign className="w-7 h-7 text-purple-600" />
+        <div className="animate-in fade-in slide-in-from-bottom-2 space-y-6">
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+            
+            <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm flex flex-col justify-between">
+              <div className="flex items-center gap-3 mb-3">
+                <div className="p-2.5 bg-purple-100 text-purple-600 rounded-xl"><DollarSign className="w-5 h-5" /></div>
+                <span className="text-xs font-black text-slate-400 uppercase tracking-wider">Total Revenue</span>
               </div>
               <div>
-                <div className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Total Revenue</div>
-                <div className="text-lg font-black text-slate-900">
-                  C${cadRevenue.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                </div>
-                {usdLoads > 0 && (
-                  <div className="text-sm font-black text-green-600">
-                    US${usdRevenue.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                  </div>
-                )}
+                <div className="text-2xl font-black text-slate-900">C${cadRevenue.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
+                {usdRevenue > 0 && <div className="text-sm font-bold text-green-600 mt-1">US${usdRevenue.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>}
               </div>
             </div>
-            <div className="bg-white p-6 rounded-3xl border border-slate-200 shadow-sm flex items-center gap-4">
-              <div className="w-14 h-14 rounded-2xl bg-red-50 flex items-center justify-center">
-                <Receipt className="w-7 h-7 text-red-600" />
+
+            <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm flex flex-col justify-between">
+              <div className="flex items-center gap-3 mb-3">
+                <div className="p-2.5 bg-red-100 text-red-600 rounded-xl"><Receipt className="w-5 h-5" /></div>
+                <span className="text-xs font-black text-slate-400 uppercase tracking-wider">Total Cost</span>
               </div>
               <div>
-                <div className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Total Cost</div>
-                <div className="text-lg font-black text-slate-900">
-                  C${cadCost.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                </div>
-                {usdLoads > 0 && (
-                  <div className="text-sm font-black text-red-600">
-                    US${usdCost.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                  </div>
-                )}
+                <div className="text-2xl font-black text-slate-900">C${cadCost.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
+                {usdCost > 0 && <div className="text-sm font-bold text-red-500 mt-1">US${usdCost.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>}
               </div>
             </div>
-            <div className="bg-white p-6 rounded-3xl border border-slate-200 shadow-sm flex items-center gap-4">
-              <div className="w-14 h-14 rounded-2xl bg-green-50 flex items-center justify-center">
-                <Wallet className="w-7 h-7 text-green-600" />
+
+            <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm flex flex-col justify-between">
+              <div className="flex items-center gap-3 mb-3">
+                <div className="p-2.5 bg-green-100 text-green-600 rounded-xl"><TrendingUp className="w-5 h-5" /></div>
+                <span className="text-xs font-black text-slate-400 uppercase tracking-wider">Net Profit</span>
               </div>
               <div>
-                <div className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Net Profit</div>
-                <div className="text-lg font-black text-slate-900">
-                  C${cadProfit.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                </div>
-                {usdLoads > 0 && (
-                  <div className="text-sm font-black text-green-600">
-                    US${usdProfit.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                  </div>
-                )}
+                <div className="text-2xl font-black text-green-600">C${cadProfit.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
+                {usdProfit > 0 && <div className="text-sm font-bold text-green-600 mt-1">US${usdProfit.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>}
               </div>
             </div>
-            <div className="bg-white p-6 rounded-3xl border border-slate-200 shadow-sm flex items-center gap-4">
-              <div className="w-14 h-14 rounded-2xl bg-blue-50 flex items-center justify-center">
-                <Activity className="w-7 h-7 text-blue-600" />
+
+            <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm flex flex-col justify-between">
+              <div className="flex items-center gap-3 mb-3">
+                <div className="p-2.5 bg-blue-100 text-blue-600 rounded-xl"><Activity className="w-5 h-5" /></div>
+                <span className="text-xs font-black text-slate-400 uppercase tracking-wider">Gross Margin</span>
               </div>
               <div>
-                <div className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Gross Margin</div>
                 <div className="text-2xl font-black text-slate-900">{grossMargin}%</div>
-                <div className="text-[10px] font-bold text-slate-400 mt-1">USD: {usdLoads} | CAD: {cadLoads}</div>
+                <div className="text-[11px] font-bold text-slate-400 mt-1">{filteredLoads.length} Total Loads</div>
               </div>
             </div>
-          </div>
-
-          <div className="bg-white p-8 rounded-[32px] border border-slate-200 shadow-sm">
-            <div className="flex items-center gap-2 mb-8">
-              <TrendingUp className="w-5 h-5 text-purple-600" />
-              <h3 className="font-black text-lg text-slate-900">Revenue & Profit Trend (6 Months)</h3>
-            </div>
-            <div className="flex items-end justify-between gap-2 h-64 mt-4">
-              {months.map((m, i) => { 
-                const profitHeight = m.revenue > 0 ? Math.max(0, (m.profit / m.revenue) * 100) : 0; 
-                return (
-                  <div key={i} className="flex flex-col items-center flex-1 group">
-                    <div className="relative w-full flex justify-center h-[200px] items-end">
-                      <div className="absolute bottom-full mb-2 opacity-0 group-hover:opacity-100 transition-opacity bg-slate-800 text-white text-[10px] font-bold px-3 py-2 rounded-xl whitespace-nowrap z-20 shadow-xl">
-                        <div className="text-purple-300">Rev: ${m.revenue.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
-                        <div className="text-green-400">Profit: ${m.profit.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
-                      </div>
-                      <div className="w-full max-w-[40px] bg-purple-100 rounded-t-xl transition-colors relative flex items-end overflow-hidden" style={{ height: `${(m.revenue / maxRev) * 100}%`, minHeight: '4px' }}>
-                        <div className="absolute inset-0 bg-gradient-to-t from-purple-500 to-purple-400 opacity-80 group-hover:opacity-100 transition-opacity"></div>
-                        <div className="w-full bg-green-400 opacity-90 z-10" style={{ height: `${profitHeight}%`, minHeight: '4px' }}></div>
-                      </div>
-                    </div>
-                    <div className="mt-4 text-xs font-bold text-slate-500 uppercase">{m.label}</div>
-                  </div>
-                ); 
-              })}
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <div className="bg-white p-6 rounded-3xl border border-slate-200 shadow-sm">
-              <div className="flex items-center gap-2 mb-6">
-                <Building className="w-5 h-5 text-blue-600" />
-                <h3 className="font-black text-sm text-slate-900 uppercase">Revenue & Profit by Customer</h3>
-              </div>
-              <div className="space-y-4">
-                {topCustomers.map((c, i) => (
-                  <div key={i} className="flex justify-between items-center p-3 hover:bg-slate-50 rounded-2xl transition-colors border border-transparent hover:border-slate-100">
-                    <div className="text-xs font-bold text-slate-700 truncate mr-2">{c.name}</div>
-                    <div className="text-right">
-                      <div className="text-sm font-black text-slate-900">${c.rev.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
-                      <div className="text-[10px] font-bold text-green-600">Profit: ${c.profit.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
-                    </div>
-                  </div>
-                ))}
-                {topCustomers.length === 0 && <div className="text-xs text-slate-400 font-bold italic">No data available</div>}
-              </div>
-            </div>
-            <div className="bg-white p-6 rounded-3xl border border-slate-200 shadow-sm">
-              <div className="flex items-center gap-2 mb-6">
-                <User className="w-5 h-5 text-orange-600" />
-                <h3 className="font-black text-sm text-slate-900 uppercase">Revenue & Profit by Driver</h3>
-              </div>
-              <div className="space-y-4">
-                {topDrivers.map((d, i) => (
-                  <div key={i} className="flex justify-between items-center p-3 hover:bg-slate-50 rounded-2xl transition-colors border border-transparent hover:border-slate-100">
-                    <div className="text-xs font-bold text-slate-700 truncate mr-2">{d.name ? d.name : 'Unknown Driver'}</div>
-                    <div className="text-right">
-                      <div className="text-sm font-black text-slate-900">${d.rev.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
-                      <div className="text-[10px] font-bold text-green-600">Profit: ${d.profit.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
-                    </div>
-                  </div>
-                ))}
-                {topDrivers.length === 0 && <div className="text-xs text-slate-400 font-bold italic">No data available</div>}
-              </div>
-            </div>
-            <div className="bg-white p-6 rounded-3xl border border-slate-200 shadow-sm">
-              <div className="flex items-center gap-2 mb-6">
-                <Truck className="w-5 h-5 text-purple-600" />
-                <h3 className="font-black text-sm text-slate-900 uppercase">Revenue & Profit by Truck</h3>
-              </div>
-              <div className="space-y-4">
-                {topTrucks.map((t, i) => (
-                  <div key={i} className="flex justify-between items-center p-3 hover:bg-slate-50 rounded-2xl transition-colors border border-transparent hover:border-slate-100">
-                    <div className="text-xs font-bold text-slate-700 truncate mr-2">{t.name ? `Truck ${t.name}` : 'Unknown Truck'}</div>
-                    <div className="text-right">
-                      <div className="text-sm font-black text-slate-900">${t.rev.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
-                      <div className="text-[10px] font-bold text-green-600">Profit: ${t.profit.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
-                    </div>
-                  </div>
-                ))}
-                {topTrucks.length === 0 && <div className="text-xs text-slate-400 font-bold italic">No data available</div>}
-              </div>
-            </div>
-            <div className="bg-white p-6 rounded-3xl border border-slate-200 shadow-sm">
-              <div className="flex items-center gap-2 mb-6">
-                <MapPin className="w-5 h-5 text-rose-600" />
-                <h3 className="font-black text-sm text-slate-900 uppercase">Revenue & Profit by Lane</h3>
-              </div>
-              <div className="space-y-4">
-                {topLanes.map((l, i) => (
-                  <div key={i} className="flex justify-between items-center p-3 hover:bg-slate-50 rounded-2xl transition-colors border border-transparent hover:border-slate-100">
-                    <div className="text-[10px] font-bold text-slate-600 truncate mr-2 bg-slate-100 px-2 py-1 rounded-lg border border-slate-200">{l.name}</div>
-                    <div className="text-right">
-                      <div className="text-sm font-black text-slate-900">${l.rev.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
-                      <div className="text-[10px] font-bold text-green-600">Profit: ${l.profit.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
-                    </div>
-                  </div>
-                ))}
-                {topLanes.length === 0 && <div className="text-xs text-slate-400 font-bold italic">No data available</div>}
-              </div>
-            </div>
-          </div>
-        </>
-      )}
-
-      {viewType === 'truck' && (
-        <div className="bg-white rounded-2xl border shadow-sm overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full text-left">
-              <thead className="bg-slate-50 border-b">
-                <tr className="text-xs font-black text-slate-400 uppercase">
-                  <th className="px-4 py-3">Truck</th>
-                  <th className="px-4 py-3 text-right">Revenue</th>
-                  <th className="px-4 py-3 text-right">Cost</th>
-                  <th className="px-4 py-3 text-right">Profit</th>
-                  <th className="px-4 py-3 text-right">Margin</th>
-                  <th className="px-4 py-3">Drivers</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y">
-                {truckProfitData.map((item) => {
-                  const margin = item.revenue > 0 ? ((item.profit / item.revenue) * 100).toFixed(1) : 0;
-                  return (
-                    <tr key={item.truck} className="hover:bg-slate-50">
-                      <td className="px-4 py-3 font-bold text-slate-800">🚛 {item.truck}</td>
-                      <td className="px-4 py-3 text-right font-bold text-green-600">${item.revenue.toFixed(2)}</td>
-                      <td className="px-4 py-3 text-right font-bold text-red-600">${item.cost.toFixed(2)}</td>
-                      <td className={`px-4 py-3 text-right font-black ${item.profit >= 0 ? 'text-green-700' : 'text-red-700'}`}>${item.profit.toFixed(2)}</td>
-                      <td className={`px-4 py-3 text-right font-bold ${margin >= 0 ? 'text-green-600' : 'text-red-600'}`}>{margin}%</td>
-                      <td className="px-4 py-3 text-sm text-slate-500">{item.drivers.join(', ') || 'No drivers'}</td>
-                    </tr>
-                  );
-                })}
-                {truckProfitData.length === 0 && (
-                  <tr><td colSpan="6" className="px-4 py-8 text-center text-slate-400">No data for selected month</td></tr>
-                )}
-              </tbody>
-            </table>
           </div>
         </div>
       )}
 
-      {viewType === 'driver' && (
-        <div className="bg-white rounded-2xl border shadow-sm overflow-hidden">
+      {/* ================= VIEW: TABLES ================= */}
+      {viewType !== 'overview' && (
+        <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden animate-in fade-in slide-in-from-bottom-2">
           <div className="overflow-x-auto">
-            <table className="w-full text-left">
-              <thead className="bg-slate-50 border-b">
-                <tr className="text-xs font-black text-slate-400 uppercase">
-                  <th className="px-4 py-3">Driver</th>
-                  <th className="px-4 py-3">Truck</th>
-                  <th className="px-4 py-3 text-right">Revenue</th>
-                  <th className="px-4 py-3 text-right">Cost</th>
-                  <th className="px-4 py-3 text-right">Profit</th>
-                  <th className="px-4 py-3 text-right">Margin</th>
-                  <th className="px-4 py-3 text-right">Hours</th>
+            <table className="w-full text-left border-collapse min-w-[800px]">
+              <thead>
+                <tr className="bg-slate-50/80 border-b border-slate-200 text-[10px] font-black text-slate-400 uppercase tracking-widest">
+                  
+                  {viewType === 'customer' && <><th className="px-6 py-4">Customer</th><th className="px-6 py-4 text-center">Total Loads</th><th className="px-6 py-4 text-right">Revenue</th><th className="px-6 py-4 text-right">Profit</th><th className="px-6 py-4 text-right">Margin</th></>}
+                  {viewType === 'truck' && <><th className="px-6 py-4">Truck</th><th className="px-6 py-4">Drivers</th><th className="px-6 py-4 text-right">Revenue</th><th className="px-6 py-4 text-right">Profit</th><th className="px-6 py-4 text-right">Margin</th></>}
+                  {viewType === 'driver' && <><th className="px-6 py-4">Driver</th><th className="px-6 py-4">Truck</th><th className="px-6 py-4 text-right">Hours</th><th className="px-6 py-4 text-right">Revenue</th><th className="px-6 py-4 text-right">Profit</th></>}
+                  {viewType === 'lane' && <><th className="px-6 py-4">Lane</th><th className="px-6 py-4 text-center">Total Loads</th><th className="px-6 py-4 text-right">Revenue</th><th className="px-6 py-4 text-right">Profit</th><th className="px-6 py-4 text-right">Margin</th></>}
+                  
                 </tr>
               </thead>
-              <tbody className="divide-y">
-                {driverProfitData.map((item) => {
-                  const margin = item.revenue > 0 ? ((item.profit / item.revenue) * 100).toFixed(1) : 0;
+              <tbody className="divide-y divide-slate-100">
+                
+                {/* 1. CUSTOMER ROWS */}
+                {viewType === 'customer' && groupedData.customers.map(c => {
+                  const margin = c.rev > 0 ? ((c.profit / c.rev) * 100).toFixed(1) : 0;
                   return (
-                    <tr key={item.driver} className="hover:bg-slate-50">
-                      <td className="px-4 py-3 font-bold text-slate-800">👤 {item.driver}</td>
-                      <td className="px-4 py-3 text-sm text-slate-500">{item.truckNo}</td>
-                      <td className="px-4 py-3 text-right font-bold text-green-600">${item.revenue.toFixed(2)}</td>
-                      <td className="px-4 py-3 text-right font-bold text-red-600">${item.cost.toFixed(2)}</td>
-                      <td className={`px-4 py-3 text-right font-black ${item.profit >= 0 ? 'text-green-700' : 'text-red-700'}`}>${item.profit.toFixed(2)}</td>
-                      <td className={`px-4 py-3 text-right font-bold ${margin >= 0 ? 'text-green-600' : 'text-red-600'}`}>{margin}%</td>
-                      <td className="px-4 py-3 text-right text-sm text-slate-500">{item.hours.toFixed(1)}h</td>
+                    <tr key={c.name} className="hover:bg-slate-50 transition-colors">
+                      <td className="px-6 py-4 font-bold text-slate-800 text-sm">{c.name}</td>
+                      <td className="px-6 py-4 text-center font-bold text-blue-600">{c.loads}</td>
+                      <td className="px-6 py-4 text-right font-black text-slate-700">${c.rev.toLocaleString(undefined, { minimumFractionDigits: 2 })}</td>
+                      <td className="px-6 py-4 text-right font-black text-green-600">${c.profit.toLocaleString(undefined, { minimumFractionDigits: 2 })}</td>
+                      <td className="px-6 py-4 text-right"><span className={`px-2 py-1 rounded-md text-xs font-bold ${margin >= 20 ? 'bg-green-100 text-green-700' : 'bg-amber-100 text-amber-700'}`}>{margin}%</span></td>
                     </tr>
                   );
                 })}
-                {driverProfitData.length === 0 && (
-                  <tr><td colSpan="7" className="px-4 py-8 text-center text-slate-400">No data for selected month</td></tr>
-                )}
+
+                {/* 2. TRUCK ROWS */}
+                {viewType === 'truck' && groupedData.trucks.map(t => {
+                  const margin = t.rev > 0 ? ((t.profit / t.rev) * 100).toFixed(1) : 0;
+                  return (
+                    <tr key={t.name} className="hover:bg-slate-50 transition-colors">
+                      <td className="px-6 py-4 font-bold text-slate-800 text-sm">🚛 {t.name}</td>
+                      <td className="px-6 py-4 text-sm text-slate-500">{t.drivers || 'Unassigned'}</td>
+                      <td className="px-6 py-4 text-right font-black text-slate-700">${t.rev.toLocaleString(undefined, { minimumFractionDigits: 2 })}</td>
+                      <td className="px-6 py-4 text-right font-black text-green-600">${t.profit.toLocaleString(undefined, { minimumFractionDigits: 2 })}</td>
+                      <td className="px-6 py-4 text-right"><span className={`px-2 py-1 rounded-md text-xs font-bold ${margin >= 20 ? 'bg-green-100 text-green-700' : 'bg-amber-100 text-amber-700'}`}>{margin}%</span></td>
+                    </tr>
+                  );
+                })}
+
+                {/* 3. DRIVER ROWS */}
+                {viewType === 'driver' && groupedData.drivers.map(d => (
+                  <tr key={d.name} className="hover:bg-slate-50 transition-colors">
+                    <td className="px-6 py-4 font-bold text-slate-800 text-sm">👤 {d.name}</td>
+                    <td className="px-6 py-4 text-sm text-slate-500">{d.truckNo}</td>
+                    <td className="px-6 py-4 text-right font-bold text-slate-600">{d.hours.toFixed(1)}h</td>
+                    <td className="px-6 py-4 text-right font-black text-slate-700">${d.rev.toLocaleString(undefined, { minimumFractionDigits: 2 })}</td>
+                    <td className="px-6 py-4 text-right font-black text-green-600">${d.profit.toLocaleString(undefined, { minimumFractionDigits: 2 })}</td>
+                  </tr>
+                ))}
+
+                {/* 4. LANE ROWS */}
+                {viewType === 'lane' && groupedData.lanes.map(l => {
+                  const margin = l.rev > 0 ? ((l.profit / l.rev) * 100).toFixed(1) : 0;
+                  return (
+                    <tr key={l.name} className="hover:bg-slate-50 transition-colors">
+                      <td className="px-6 py-4 font-bold text-slate-800 text-sm">{l.name}</td>
+                      <td className="px-6 py-4 text-center font-bold text-blue-600">{l.loads}</td>
+                      <td className="px-6 py-4 text-right font-black text-slate-700">${l.rev.toLocaleString(undefined, { minimumFractionDigits: 2 })}</td>
+                      <td className="px-6 py-4 text-right font-black text-green-600">${l.profit.toLocaleString(undefined, { minimumFractionDigits: 2 })}</td>
+                      <td className="px-6 py-4 text-right"><span className={`px-2 py-1 rounded-md text-xs font-bold ${margin >= 20 ? 'bg-green-100 text-green-700' : 'bg-amber-100 text-amber-700'}`}>{margin}%</span></td>
+                    </tr>
+                  );
+                })}
+                
               </tbody>
             </table>
           </div>
@@ -7259,10 +7486,12 @@ const WorkspaceManager = ({ setCompanyId, setUserRole, setAppState, onRegistrati
         <div className="absolute bottom-[-10%] right-[-10%] w-[400px] h-[400px] bg-blue-600/10 blur-[100px] rounded-full pointer-events-none" />
         
         {/* Brand Wordmark */}
-        <div className="relative z-10 flex items-center gap-3 shrink-0">
-          <div className="w-10 h-10 bg-gradient-to-tr from-purple-600 to-indigo-500 rounded-xl flex items-center justify-center text-white shadow-[0_0_20px_rgba(124,58,237,0.3)]">
-            <Truck className="w-5 h-5" strokeWidth={2.5} />
-          </div>
+                <div className="relative z-10 flex items-center gap-3 shrink-0">
+          <img 
+            src="/nexdray-logo.png" 
+            alt="NexDray Logo" 
+            className="w-12 h-12 object-contain drop-shadow-[0_0_15px_rgba(124,58,237,0.5)]" 
+          />
           <span className="text-2xl font-black tracking-[0.15em] text-white">NEXDRAY</span>
         </div>
 
@@ -7728,6 +7957,7 @@ const App = () => {
   const [savedChassis, setSavedChassis] = useState([]);
   const [savedTrucks, setSavedTrucks] = useState([]);
   const [savedBasePrices, setSavedBasePrices] = useState([]);
+  const [savedOwnerOpRates, setSavedOwnerOpRates] = useState([]); // ✅ NEW: Owner Operator Route Rates
   const [newTerminal, setNewTerminal] = useState({
   name: '',
   code: '',
@@ -7763,6 +7993,14 @@ const [newDriver, setNewDriver] = useState({
   password: ''
 });
 // ✅ ADD THIS MISSING STATE - RIGHT HERE
+
+// ✅ ADD THIS MISSING STATE - RIGHT HERE
+const [newOwnerOpRate, setNewOwnerOpRate] = useState({
+  fromKeyword: '',
+  toKeyword: '',
+  rate: '',
+  notes: ''
+});
 const [newBasePrice, setNewBasePrice] = useState({
   location: '',
   price: '',
@@ -8064,6 +8302,16 @@ useEffect(() => {
   const q = query(collection(db, 'companies', companyId, 'basePrices'), limit(500));
   const unsubscribe = onSnapshot(q, (snapshot) => {
     setSavedBasePrices(snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id })));
+  });
+  return () => unsubscribe();
+}, [user, companyId, appState, authReady]);
+
+// ===== OWNER OPERATOR RATES LISTENER =====
+useEffect(() => {
+  if (!user || !companyId || appState !== 'dashboard' || !authReady) return;
+  const q = query(collection(db, 'companies', companyId, 'ownerOpRates'), limit(500));
+  const unsubscribe = onSnapshot(q, (snapshot) => {
+    setSavedOwnerOpRates(snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id })));
   });
   return () => unsubscribe();
 }, [user, companyId, appState, authReady]);
@@ -8886,6 +9134,181 @@ const handleImportLocations = useCallback(async (file) => {
   }
 }, [companyId, savedDestinations, setCopyFeedback]);
 
+// ===== OWNER OP RATE HANDLERS =====
+// ===== OWNER OP RATE HANDLERS =====
+const handleAddOwnerOpRate = useCallback(async (e) => {
+  e.preventDefault();
+  if (!newOwnerOpRate?.fromKeyword?.trim() || !newOwnerOpRate?.toKeyword?.trim() || !user || !companyId) {
+    setCopyFeedback("❌ Please enter origin keyword, destination keyword, and rate");
+    return;
+  }
+  try {
+    await addDoc(collection(db, 'companies', companyId, 'ownerOpRates'), {
+      fromKeyword: sanitizeInput(newOwnerOpRate.fromKeyword.trim()),
+      toKeyword: sanitizeInput(newOwnerOpRate.toKeyword.trim()),
+      rate: parseFloat(newOwnerOpRate.rate) || 0,
+      notes: sanitizeInput(newOwnerOpRate.notes || ''),
+      companyId: companyId,
+      createdAt: new Date().toISOString()
+    });
+    if (isMountedRef.current) {
+      setNewOwnerOpRate({ fromKeyword: '', toKeyword: '', rate: '', notes: '' });
+      setCopyFeedback("✅ Owner Op Route Rate saved");
+    }
+  } catch (error) {
+    console.error("Error adding owner op rate:", error);
+    if (isMountedRef.current) setCopyFeedback("❌ Failed to save rate");
+  }
+}, [user, companyId, newOwnerOpRate, setCopyFeedback, isMountedRef]);
+
+// ✅ THE UPDATE FUNCTION IS NOW SEPARATE AND OUTSIDE
+const handleUpdateOwnerOpRate = useCallback(async (rateId, updatedData) => {
+  if (!user || !companyId || !rateId) return;
+  try {
+    const rateRef = doc(db, 'companies', companyId, 'ownerOpRates', rateId);
+    await updateDoc(rateRef, {
+      fromKeyword: sanitizeInput(updatedData.fromKeyword.trim()),
+      toKeyword: sanitizeInput(updatedData.toKeyword.trim()),
+      rate: parseFloat(updatedData.rate) || 0,
+      notes: sanitizeInput(updatedData.notes || ''),
+      updatedAt: new Date().toISOString()
+    });
+    if (isMountedRef.current) setCopyFeedback("✅ Route Rate updated successfully");
+  } catch (error) {
+    console.error("Error updating rate:", error);
+    if (isMountedRef.current) setCopyFeedback("❌ Failed to update rate");
+  }
+}, [user, companyId, setCopyFeedback, isMountedRef]);
+
+// ✅ NEW: IMPORT OWNER OP RATES FROM EXCEL
+const handleImportOwnerOpRates = useCallback(async (file) => {
+  if (!file || !companyId) {
+    setCopyFeedback("❌ No file selected or company not found");
+    return;
+  }
+
+  try {
+    setIsImporting(true);
+    setCopyFeedback("📊 Processing Owner Op Rates Excel...");
+
+    const reader = new FileReader();
+    reader.onload = async (e) => {
+      try {
+        const data = new Uint8Array(e.target.result);
+        const workbook = XLSX.read(data, { type: 'array' });
+        const firstSheetName = workbook.SheetNames[0];
+        const worksheet = workbook.Sheets[firstSheetName];
+        
+        // Convert to array of arrays
+        const json = XLSX.utils.sheet_to_json(worksheet, { header: 1 });
+        const ratesToSave = [];
+
+        // Helper to clean up the text (e.g. "CN/CP to Calgary Local customer" -> "CN", "Calgary")
+        const cleanKeyword = (str, isLeftSide) => {
+          if (!str) return '';
+          let cleaned = str.toUpperCase().trim();
+          
+          // Remove common filler words
+          cleaned = cleaned.replace(/LOCAL CUSTOMER|CUSTOMER|LOCAL|EMPTY DROP|STOP OFF|DEPOT/g, '').trim();
+          
+          // Standardize specific terms
+          if (isLeftSide) {
+            if (cleaned.includes('CN/CP') || cleaned.includes('CN / CP') || cleaned.includes('CN')) return 'CN';
+          } else {
+            if (cleaned.includes('IFS YARD') || cleaned.includes('YARD')) return 'YARD';
+          }
+          
+          return cleaned.replace(/^-|-$/g, '').trim(); // remove leading/trailing dashes
+        };
+
+        // Loop through every row starting from row 4 (index 3)
+        for (let i = 3; i < json.length; i++) {
+          const row = json[i];
+          if (!row || row.length === 0) continue;
+
+          // --- Process LEFT Side (Columns A & B) ---
+          const leftDesc = row[0];
+          const leftRate = row[1];
+          if (leftDesc && typeof leftDesc === 'string' && leftDesc.toLowerCase().includes(' to ')) {
+            const parts = leftDesc.toLowerCase().split(' to ');
+            if (parts.length >= 2) {
+              const fromK = cleanKeyword(parts[0], true);
+              const toK = cleanKeyword(parts[1], true);
+              const rate = parseFloat(String(leftRate).replace(/[^0-9.]/g, ''));
+              
+              if (fromK && toK && !isNaN(rate)) {
+                ratesToSave.push({ fromKeyword: fromK, toKeyword: toK, rate: rate, notes: leftDesc });
+              }
+            }
+          }
+
+          // --- Process RIGHT Side (Columns D & E) ---
+          const rightDesc = row[3]; // Column D is index 3
+          const rightRate = row[4]; // Column E is index 4
+          if (rightDesc && typeof rightDesc === 'string' && rightDesc.toLowerCase().includes(' to ')) {
+            const parts = rightDesc.toLowerCase().split(' to ');
+            if (parts.length >= 2) {
+              const fromK = cleanKeyword(parts[0], false);
+              const toK = cleanKeyword(parts[1], false);
+              const rate = parseFloat(String(rightRate).replace(/[^0-9.]/g, ''));
+
+              if (fromK && toK && !isNaN(rate)) {
+                ratesToSave.push({ fromKeyword: fromK, toKeyword: toK, rate: rate, notes: rightDesc });
+              }
+            }
+          }
+        }
+
+        if (ratesToSave.length > 0) {
+          const batch = writeBatch(db);
+          ratesToSave.forEach(item => {
+            const docRef = doc(collection(db, 'companies', companyId, 'ownerOpRates'));
+            batch.set(docRef, {
+              ...item,
+              companyId: companyId,
+              createdAt: new Date().toISOString()
+            });
+          });
+          await batch.commit();
+          setCopyFeedback(`✅ Successfully imported ${ratesToSave.length} Owner Op Route Rates!`);
+        } else {
+          setCopyFeedback("⚠️ No valid routes found. Please check the Excel format.");
+        }
+      } catch (err) {
+        console.error("Excel parsing error:", err);
+        setCopyFeedback("❌ Failed to parse Excel file.");
+      } finally {
+        setIsImporting(false);
+      }
+    };
+    reader.readAsArrayBuffer(file);
+  } catch (error) {
+    console.error("Import error:", error);
+    setCopyFeedback("❌ Failed to import file.");
+    setIsImporting(false);
+  }
+}, [companyId, setCopyFeedback]);
+
+const executeDeleteOwnerOpRate = useCallback(async (id) => {
+  if (!user || !companyId || !id) return;
+  try {
+    await deleteDoc(doc(db, 'companies', companyId, 'ownerOpRates', id));
+    if (isMountedRef.current) setCopyFeedback("✅ Route Rate deleted");
+  } catch (error) {
+    console.error("Error deleting rate:", error);
+    if (isMountedRef.current) setCopyFeedback("❌ Failed to delete rate");
+  }
+}, [user, companyId, setCopyFeedback, isMountedRef]);
+
+const confirmDeleteOwnerOpRate = useCallback((id) => {
+  setConfirmModal({
+    isOpen: true,
+    title: 'Delete Route Rate?',
+    message: 'Are you sure you want to delete this route rate?',
+    onConfirm: () => executeDeleteOwnerOpRate(id)
+  });
+}, [executeDeleteOwnerOpRate]);
+
 const executeDeleteBasePrice = useCallback(async (id) => {
   if (!user || !companyId || !id) return;
   try {
@@ -9400,11 +9823,16 @@ const handleSubmitLoad = useCallback(async (formData) => {
   yardStorageEndDate: formatDateForStorage(formData.yardStorageEndDate),
   chassisStartDate: formatDateForStorage(formData.chassisStartDate),
   chassisEndDate: formatDateForStorage(formData.chassisEndDate),
-  legs: (formData.legs || []).map(leg => ({
-    ...leg,
-    legDate: formatDateForStorage(leg.legDate)
-  }))
-};
+                legs: (formData.legs || []).map(leg => {
+            const mainNotes = formData.notes ? formData.notes.trim() : '';
+            const legNotes = leg.notes ? leg.notes.trim() : '';
+            return {
+              ...leg,
+              notes: mainNotes || legNotes, // ✅ Copies main notes to the leg
+              legDate: formatDateForStorage(leg.legDate)
+            };
+          })
+        };
 
   // ===== PREPARE DATA FOR SAVING =====
   const now = new Date().toISOString();
@@ -9444,8 +9872,61 @@ const handleSubmitLoad = useCallback(async (formData) => {
     containerStatusHistory: formattedFormData.containerStatusHistory || [],
   };
 
-  if (!editingId) {
+    if (!editingId) {
     cleanedData.createdAt = now;
+    cleanedData.createdBy = userEmail || user?.email || 'Unknown';
+    // ✅ Initialize audit log on creation
+    cleanedData.auditLog = [{
+      timestamp: now,
+      user: userEmail || user?.email || 'Unknown',
+      role: userRole,
+      action: 'Created Load',
+      changes: []
+    }];
+  } else {
+    // ✅ If editing, calculate EXACTLY what changed
+    try {
+      const oldSnap = await getDoc(doc(db, 'companies', companyId, 'loads', editingId));
+      if (oldSnap.exists()) {
+        const oldData = oldSnap.data();
+        const changes = [];
+        const fieldsToTrack = [
+          'status', 'containerNo', 'customerName', 'appointmentDate', 'appointmentTime', 
+          'delivery', 'terminal', 'size', 'weight', 'pickupNo', 'poNumber', 
+          'customerRefNo', 'currency', 'isTerminated', 'isReadyForPickup', 'isDroppedAtCustomer',
+          'isGrounded', 'isInYard', 'chassisNumber', 'loadType', 'shipmentType'
+        ];
+        
+        fieldsToTrack.forEach(field => {
+          const oldVal = oldData[field] !== undefined ? String(oldData[field]) : '';
+          const newVal = cleanedData[field] !== undefined ? String(cleanedData[field]) : '';
+          if (oldVal !== newVal) {
+            changes.push({ field, from: oldVal || 'Empty', to: newVal || 'Empty' });
+          }
+        });
+
+        // Check if Trip Legs changed
+        if (JSON.stringify(oldData.legs) !== JSON.stringify(cleanedData.legs)) {
+          changes.push({ field: 'Trip Legs', from: 'Previous Legs', to: 'Updated Legs' });
+        }
+
+        // Only add an audit entry if something ACTUALLY changed
+        if (changes.length > 0) {
+          const newEntry = {
+            timestamp: now,
+            user: userEmail || user?.email || 'Unknown',
+            role: userRole,
+            action: 'Edited Load',
+            changes: changes
+          };
+          cleanedData.auditLog = [...(oldData.auditLog || []), newEntry];
+        } else {
+          cleanedData.auditLog = oldData.auditLog || []; // No changes, keep old log
+        }
+      }
+    } catch (err) {
+      console.error("Failed to generate audit diff:", err);
+    }
   }
 
     // Remove legacy fields
@@ -9834,19 +10315,38 @@ await updateDoc(driverRef, {
 }, [companyId, setCopyFeedback]);
 
   // ========== OTHER HANDLERS ==========
-  const handleDraftEmail = useCallback((load) => {
+    const handleDraftEmail = useCallback(async (load) => {
+    // ✅ STRICT CHECK: Require Accounting Email
+    let customer = null;
+    if (load.customerName) {
+      const custQuery = query(
+        collection(db, 'companies', companyId, 'customers'),
+        where('name', '==', load.customerName),
+        limit(1)
+      );
+      const custSnap = await getDocs(custQuery);
+      if (!custSnap.empty) customer = custSnap.docs[0].data();
+    }
+
+    if (!customer || !customer.accountingEmail || !customer.accountingEmail.trim()) {
+      setCopyFeedback("❌ Customer is missing an Accounting Email. Please add it in the Address Book (Customers tab).");
+      return;
+    }
+
     const currencySymbol = load?.currency === 'USD' ? 'US$' : 'C$';
     const total = calculateTotal(load);
     const template = `Dear ${load?.customerName || 'Customer'},\n\nPlease find attached the invoice for the following shipment:\n\nInvoice Details:\n- Container: ${load?.containerNo || 'N/A'}\n- PO Number: ${load?.poNumber || 'N/A'}\n- Reference: ${load?.customerRefNo || 'N/A'}\n- Amount Due: ${currencySymbol}${total}\n\nPlease confirm receipt of this invoice.\n\nThank you for your business.\n\nBest regards,\n${companyName || 'Company'} Dispatch Team`;
-    setDraftEmail({ isOpen: true, content: template, load: load });
-  }, [companyName]);
+    
+    // ✅ Pass the accounting email to the draft email state
+    setDraftEmail({ isOpen: true, content: template, load: { ...load, customerEmail: customer.accountingEmail.trim() } });
+  }, [companyName, companyId]);
 
   const handleSendEmail = useCallback((finalContent) => {
     const now = Date.now(); if (now - lastEmailTimeRef.current < EMAIL_COOLDOWN_MS) { setCopyFeedback("❌ Please wait before sending another email"); return; }
     lastEmailTimeRef.current = now; const load = draftEmail.load;
     if (!load || !load.customerEmail) { setCopyFeedback("❌ No customer email found"); return; }
     if (!isValidEmail(load.customerEmail)) { setCopyFeedback("❌ Invalid customer email format"); return; }
-    if (!["owner", "admin", "accounting"].includes(userRole)) { setCopyFeedback("❌ Only Admin or Accounting can send invoices"); return; }
+    if (!["owner", "admin", "accounting", "customer_service"].includes(userRole)) { setCopyFeedback("❌ Only Admin, Accounting, or Customer Service can send invoices"); return; }
     const sanitizedContent = sanitizeEmailContent(finalContent);
     let emailContent = sanitizedContent; emailContent += "\n\n" + "─".repeat(60) + "\n📎 SHIPMENT DOCUMENTS\n" + "─".repeat(60) + "\n\n";
     let hasDocuments = false;
@@ -9868,33 +10368,40 @@ const handleApproveBilling = useCallback(async (loadId) => {
     return;
   }
   try {
-                // Reserve an invoice number
+    // ✅ FIX: Use runTransaction to prevent duplicate invoice numbers
     const generateInvoiceNumber = async () => {
       const counterRef = doc(db, 'companies', companyId, 'counters', 'invoices');
-      
-      // ✅ SMART START: If it's IFS Transport, start at 7942. Otherwise, start at 1.
       const isIFS = (companyName || '').toUpperCase().includes('IFS') || (companyName || '').toUpperCase().includes('TRANSPORT');
       const START_NUM = isIFS ? 7942 : 1; 
 
       let nextSequence = START_NUM;
+      
       try {
-        const counterSnap = await getDoc(counterRef);
-        if (counterSnap.exists()) {
-          const data = counterSnap.data();
-          const currentSeq = data.sequence || data.lastNumber || (START_NUM - 1);
+        await runTransaction(db, async (transaction) => {
+          const counterDoc = await transaction.get(counterRef);
+          let currentSeq = START_NUM - 1;
+          
+          if (counterDoc.exists()) {
+            const data = counterDoc.data();
+            currentSeq = data.sequence || data.lastNumber || currentSeq;
+          }
+          
           nextSequence = currentSeq + 1;
-          await updateDoc(counterRef, { sequence: nextSequence, lastNumber: nextSequence, updatedAt: new Date().toISOString() });
-        } else {
-          await setDoc(counterRef, { sequence: nextSequence, lastNumber: nextSequence, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
-        }
+          
+          if (counterDoc.exists()) {
+            transaction.update(counterRef, { sequence: nextSequence, lastNumber: nextSequence, updatedAt: new Date().toISOString() });
+          } else {
+            transaction.set(counterRef, { sequence: nextSequence, lastNumber: nextSequence, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+          }
+        });
       } catch (error) {
         console.error('Counter error:', error);
-        nextSequence = START_NUM;
+        nextSequence = START_NUM; 
       }
       return String(nextSequence); 
     };
 
-        const invoiceNumber = await generateInvoiceNumber();
+    const invoiceNumber = await generateInvoiceNumber();
 
     // ✅ NEW: Instantly update the UI before waiting for the database
     setPaginatedLoads(prev => prev.map(load => 
@@ -9923,15 +10430,13 @@ const handleApproveBilling = useCallback(async (loadId) => {
     
     setCopyFeedback(`✅ Charges approved! Invoice #${invoiceNumber} reserved`);
     
-    // ❌ REMOVED: if (activeTab === 'billing') await fetchPaginatedLoads(true);
-    // (The real-time listener will automatically sync the background data without causing a screen reload)
   } catch (error) {
     console.error("Approval error:", error);
     setCopyFeedback("❌ Failed to approve billing");
   }
-}, [user, companyId, userEmail, setCopyFeedback, activeTab, fetchPaginatedLoads]);
+}, [user, companyId, userEmail, setCopyFeedback, activeTab, fetchPaginatedLoads, companyName]);
 
-// ✅ NEW — Creates the FULL invoice from the load's data
+  // ✅ NEW — Creates the FULL invoice from the load's data
 const handleGenerateInvoice = useCallback(async (loadId) => {
   if (!user || !companyId || !loadId) {
     setCopyFeedback("❌ Missing required data");
@@ -9947,14 +10452,14 @@ const handleGenerateInvoice = useCallback(async (loadId) => {
 
     // Build items from load's revenue
     const items = (load.revenueItems || []).map(item => ({
-  item: item.item || 'Service',
-  details: item.details || '', // ✅ ADD THIS LINE
-  qty: safeFloat(item.qty || 1),
-  uom: 'RATE',
-  rate: safeFloat(item.rate),
-  amount: safeFloat(item.amount),
-  tax: 0,
-}));
+      item: item.item || 'Service',
+      details: item.details || '',
+      qty: safeFloat(item.qty || 1),
+      uom: 'RATE',
+      rate: safeFloat(item.rate),
+      amount: safeFloat(item.amount),
+      tax: 0,
+    }));
 
     if (items.length === 0) {
       items.push({
@@ -9977,7 +10482,7 @@ const handleGenerateInvoice = useCallback(async (loadId) => {
     dueObj.setDate(dueObj.getDate() + 30);
     const dueDate = dueObj.toISOString().split('T')[0];
 
-        // Get customer info
+    // Get customer info
     let customer = null;
     if (load.customerName) {
       const custQuery = query(
@@ -9989,7 +10494,13 @@ const handleGenerateInvoice = useCallback(async (loadId) => {
       if (!custSnap.empty) customer = custSnap.docs[0].data();
     }
 
-          // ✅ SMART FIX: Force new number if it's an old INV- format, lower than the starting number, or missing
+    // ✅ STRICT CHECK: Require Accounting Email
+    if (!customer || !customer.accountingEmail || !customer.accountingEmail.trim()) {
+      setCopyFeedback("❌ Customer is missing an Accounting Email. Please add it in the Address Book (Customers tab) before generating an invoice.");
+      return;
+    }
+
+    // ✅ SMART FIX: Force new number if it's an old INV- format, lower than the starting number, or missing
     const isIFS = (companyName || '').toUpperCase().includes('IFS') || (companyName || '').toUpperCase().includes('TRANSPORT');
     const START_NUM = isIFS ? 7942 : 1;
 
@@ -10000,21 +10511,33 @@ const handleGenerateInvoice = useCallback(async (loadId) => {
                            isNaN(numericInv) || 
                            numericInv < START_NUM;
 
-        if (needsNewNumber) {
+    if (needsNewNumber) {
       const counterRef = doc(db, 'companies', companyId, 'counters', 'invoices');
-      const counterSnap = await getDoc(counterRef);
-      let nextSeq = 7944; // ✅ Default start
       
-      if (counterSnap.exists()) {
-        const data = counterSnap.data();
-        const currentSeq = data.sequence || data.lastNumber || 7943;
-        // Math.max ensures that even if the DB counter is low, it jumps to at least 7944
-        nextSeq = Math.max(currentSeq + 1, 7944); 
-        await updateDoc(counterRef, { sequence: nextSeq, lastNumber: nextSeq, updatedAt: new Date().toISOString() });
-      } else {
-        await setDoc(counterRef, { sequence: nextSeq, lastNumber: nextSeq, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+      // ✅ FIX: Use runTransaction here as well
+      try {
+        await runTransaction(db, async (transaction) => {
+          const counterDoc = await transaction.get(counterRef);
+          let currentSeq = 7943; 
+          
+          if (counterDoc.exists()) {
+            const data = counterDoc.data();
+            currentSeq = data.sequence || data.lastNumber || currentSeq;
+          }
+          
+          let nextSeq = Math.max(currentSeq + 1, 7944); 
+          invoiceNumber = String(nextSeq);
+          
+          if (counterDoc.exists()) {
+            transaction.update(counterRef, { sequence: nextSeq, lastNumber: nextSeq, updatedAt: new Date().toISOString() });
+          } else {
+            transaction.set(counterRef, { sequence: nextSeq, lastNumber: nextSeq, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
+          }
+        });
+      } catch (err) {
+        console.error("Transaction failed:", err);
+        invoiceNumber = String(7944 + Math.floor(Math.random() * 100)); 
       }
-      invoiceNumber = String(nextSeq);
     }
 
     // ✅ NEW: Look for the termination leg to get the exact return date
@@ -10028,7 +10551,7 @@ const handleGenerateInvoice = useCallback(async (loadId) => {
       containerNo: load.containerNo || 'N/A',
       workOrderNo: load.workOrderNo || 'N/A',
       customerName: load.customerName || 'N/A',
-      customerEmail: customer?.accountingEmail || customer?.email || load.customerEmail || '',
+      customerEmail: customer.accountingEmail.trim(), 
       customerAddress: customer?.address || load.customerAddress || '',
       billTo: customer?.name || load.customerName || 'N/A',
       salesRep: load.billingApprovedBy || userEmail || 'N/A',
@@ -10046,16 +10569,13 @@ const handleGenerateInvoice = useCallback(async (loadId) => {
       billingApprovedAt: load.billingApprovedAt || null,
       createdAt: new Date().toISOString(),
       createdBy: userEmail || 'N/A',
-      
-      // ✅ THE FIX: Pulling dates from the exact fields you showed in the screenshots
       poNumber: load.poNumber || 'N/A',
       size: load.size || 'N/A',
       weight: load.weight || 'N/A',
       customerRefNo: load.customerRefNo || 'N/A',
-      
       pickupDate: load.legs?.[0]?.legDate || load.erdDate || load.appointmentDate || '',
       deliveryDate: load.deliveryDate || load.appointmentDate || load.legs?.[0]?.legDate || '',
-            returnDate: calculatedReturnDate,
+      returnDate: calculatedReturnDate,
       deliverTo: load.delivery || 'N/A',
     };
 
@@ -10090,7 +10610,7 @@ const handleGenerateInvoice = useCallback(async (loadId) => {
     console.error('Generate invoice error:', error);
     setCopyFeedback("❌ Failed to generate invoice: " + error.message);
   }
-}, [user, companyId, userEmail, setCopyFeedback, activeTab, fetchPaginatedLoads]);
+}, [user, companyId, userEmail, setCopyFeedback, activeTab, fetchPaginatedLoads, companyName]);
 
 // ✅ NEW — Opens the invoice from History tab
 const handleEditInvoiceFromHistory = useCallback((load) => {
@@ -10100,13 +10620,30 @@ const handleEditInvoiceFromHistory = useCallback((load) => {
   setCopyFeedback("📧 Opening invoice...");
 }, [setCopyFeedback]);
 
- const handleSendInvoiceEmail = useCallback(async (load, fromEmail) => {
+  const handleSendInvoiceEmail = useCallback(async (load, fromEmail) => {
   // ✅ CHECK: Billing must be approved before sending
   if (!load?.billingApproved) {
     setCopyFeedback("❌ Billing must be approved before sending invoice.");
     return;
   }
-  if (!load || !load.customerEmail) { setCopyFeedback("❌ No customer email found"); return; }
+
+  // ✅ STRICT CHECK: Require Accounting Email
+  let customer = null;
+  if (load.customerName) {
+    const custQuery = query(
+      collection(db, 'companies', companyId, 'customers'),
+      where('name', '==', load.customerName),
+      limit(1)
+    );
+    const custSnap = await getDocs(custQuery);
+    if (!custSnap.empty) customer = custSnap.docs[0].data();
+  }
+
+  if (!customer || !customer.accountingEmail || !customer.accountingEmail.trim()) {
+    setCopyFeedback("❌ Customer is missing an Accounting Email. Please add it in the Address Book (Customers tab).");
+    return;
+  }
+
   if (!fromEmail) { setCopyFeedback("❌ Please provide your accounting email address"); return; }
   setCopyFeedback("Generating invoice PDF and sending...");
   try {
@@ -10988,6 +11525,11 @@ return () => {
 
 // ✅ ADD resetDriverStatus HERE (after isAdmin and isDispatcher are defined)
 
+  // ✅ Landing Page Route (Marketing Website)
+  if (window.location.pathname === '/' || window.location.pathname === '/index.html') {
+    return <LandingPage />;
+  }
+
 // Driver App Route
 if (window.location.pathname.startsWith('/driver')) {
   return <DriverApp />;
@@ -11037,10 +11579,120 @@ if (appState === 'dashboard' && !authReady) {
   );
 }
 
+  // ✅✅✅ NEW: STANDALONE CONTAINER BOARD ROUTE ✅✅✅
+  // Opens in its own tab when you click "Pop Out Board"
+  if (window.location.pathname.includes('/container-board')) {
+    // Show loading screen while Firebase connects
+    if (!authReady || !companyId) {
+      return (
+        <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center space-y-4">
+          <Loader2 className="w-10 h-10 text-purple-600 animate-spin" />
+          <div className="text-sm font-bold text-slate-500 uppercase tracking-widest">
+            Loading Container Board...
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <ErrorBoundary>
+        <div className="min-h-screen bg-slate-50 p-4">
+
+          {/* Header bar */}
+          <div className="flex justify-between items-center mb-4 bg-white p-4 rounded-2xl shadow-sm border border-slate-200">
+            <div>
+              <h1 className="text-2xl font-black text-slate-900">Live Container Board</h1>
+              <p className="text-sm text-slate-500 font-medium">
+                Standalone View • {companyName}
+              </p>
+            </div>
+            <div className="flex items-center gap-3">
+              <button
+                onClick={() => window.location.reload()}
+                className="px-4 py-2 bg-blue-50 hover:bg-blue-100 text-blue-700 font-bold rounded-xl transition-colors flex items-center gap-2 border border-blue-200"
+              >
+                <RefreshCw className="w-4 h-4" /> Refresh
+              </button>
+              <button
+                onClick={() => window.close()}
+                className="px-4 py-2 bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold rounded-xl transition-colors flex items-center gap-2"
+              >
+                <X className="w-4 h-4" /> Close Tab
+              </button>
+            </div>
+          </div>
+
+          {/* Container Board */}
+          <ContainerBoard
+            companyId={companyId}
+            onEdit={handleEdit}
+            setFeedback={setCopyFeedback}
+          />
+
+          {/* LoadForm — allows editing directly inside the pop-out window */}
+          <LoadForm
+            isOpen={isFormOpen}
+            onClose={() => { setIsFormOpen(false); setEditingId(null); setEditingLoadData(null); }}
+            onSubmit={handleSubmitLoad}
+            initialData={loadToEdit}
+            savedCustomers={savedCustomers}
+            savedDestinations={savedDestinations}
+            savedDrivers={savedDrivers}
+            savedBasePrices={savedBasePrices}
+            apiKey={GEMINI_API_KEY}
+            companyId={companyId}
+            userId={user?.uid}
+            userRole={userRole}
+            userEmail={userEmail}
+            setFeedback={setCopyFeedback}
+            currentLocation={currentLocation}
+            userAccessibleLocations={userAccessibleLocations}
+            dataSharingMode={dataSharingMode}
+            companyLocations={companyLocations}
+            companyTerminals={savedTerminals}
+            companyName={companyName}
+            companyDetails={companyDetails}
+            downloadDocument={downloadDocument}
+            savedOwnerOpRates={savedOwnerOpRates}
+          />
+
+          {/* Global feedback toast */}
+          {copyFeedback && (
+            <div className={`fixed top-4 left-1/2 -translate-x-1/2 z-[100] px-6 py-3 rounded-2xl shadow-2xl flex items-center gap-3 animate-in fade-in slide-in-from-top-4 duration-300 ${
+              copyFeedback.includes('Error') || copyFeedback.includes('Failed') || copyFeedback.includes('❌')
+                ? 'bg-red-600 text-white'
+                : 'bg-slate-900 text-white'
+            }`}>
+              {copyFeedback.includes('Error') || copyFeedback.includes('Failed') || copyFeedback.includes('❌')
+                ? <AlertTriangle className="w-5 h-5 text-white" />
+                : <Check className="w-5 h-5 text-green-400" />}
+              <span className="font-bold text-sm">{copyFeedback}</span>
+            </div>
+          )}
+
+        </div>
+      </ErrorBoundary>
+    );
+  }
+  // ✅✅✅ END OF STANDALONE CONTAINER BOARD ROUTE ✅✅✅
+
   return (
     <ErrorBoundary>
       <div className="min-h-screen bg-slate-50 text-slate-900 font-sans selection:bg-blue-100">
-        {copyFeedback && (<div className={`fixed top-20 left-1/2 -translate-x-1/2 z-[100] px-6 py-3 rounded-2xl shadow-2xl flex items-center gap-3 animate-in fade-in slide-in-from-top-4 duration-300 ${copyFeedback.includes('Error') || copyFeedback.includes('Failed') || copyFeedback.includes('❌') ? 'bg-red-600 text-white' : 'bg-slate-900 text-white'}`}>{copyFeedback.includes('Error') || copyFeedback.includes('Failed') || copyFeedback.includes('❌') ? <AlertTriangle className="w-5 h-5 text-white" /> : <Check className="w-5 h-5 text-green-400" />}<span className="font-bold text-sm">{copyFeedback}</span></div>)}
+        {copyFeedback && (
+  <div className={`fixed z-[999] px-8 py-4 rounded-2xl shadow-2xl flex items-center gap-3 animate-in fade-in duration-300 ${
+    copyFeedback.includes('Error') || copyFeedback.includes('Failed') || copyFeedback.includes('❌') || copyFeedback.includes('⚠️')
+      ? 'top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 bg-red-600 text-white zoom-in-95 border-2 border-red-800' 
+      : 'top-20 left-1/2 -translate-x-1/2 slide-in-from-top-4 bg-slate-900 text-white'
+  }`}>
+    {copyFeedback.includes('Error') || copyFeedback.includes('Failed') || copyFeedback.includes('❌') || copyFeedback.includes('⚠️')
+      ? <AlertTriangle className="w-7 h-7 text-white animate-pulse" /> 
+      : <Check className="w-5 h-5 text-green-400" />}
+    <span className="font-black text-base tracking-wide">
+      {copyFeedback.replace('❌', '').replace('⚠️', '').trim()}
+    </span>
+  </div>
+)}
         {viewingDoc && (<div className="fixed inset-0 z-[100] flex items-center justify-center p-4"><div className="absolute inset-0 bg-slate-900/80 backdrop-blur-sm" onClick={() => setViewingDoc(null)}></div><div className="bg-white w-full max-w-4xl rounded-[32px] shadow-2xl relative z-10 overflow-hidden flex flex-col animate-in zoom-in-95 duration-200"><div className="p-6 border-b border-slate-100 flex justify-between items-center bg-slate-50/50"><div className="flex items-center gap-3"><FileText className="w-5 h-5 text-blue-600" /><h2 className="font-black text-slate-900">{viewingDoc.title}</h2></div><button onClick={() => setViewingDoc(null)} className="p-2 hover:bg-slate-200 rounded-lg transition-colors"><X className="w-5 h-5" /></button></div><div className="p-2 bg-slate-100 flex-1 min-h-[500px] overflow-auto flex items-center justify-center">{(viewingDoc.type || "").startsWith('image/') ? (<img src={viewingDoc.url || viewingDoc.data} className="max-w-full shadow-lg rounded" alt="preview" />) : (<div className="bg-white p-12 rounded-2xl text-center"><FileText className="w-16 h-16 text-blue-500 mx-auto mb-4" /><p className="font-bold text-slate-700 mb-6">{viewingDoc.name}</p><a href={viewingDoc.url || viewingDoc.data} target="_blank" rel="noreferrer" download={viewingDoc.name} className="px-8 py-3 bg-blue-600 text-white rounded-xl font-bold transition-all hover:bg-blue-700">Download to View</a></div>)}</div></div></div>)}
         {trackingLoad && (<TrackingModal load={trackingLoad} onClose={() => setTrackingLoad(null)} onUpdateStatus={handleUpdateStatus} />)}
         <DraftEmailModal isOpen={draftEmail.isOpen} onClose={() => setDraftEmail({ ...draftEmail, isOpen: false })} content={draftEmail.content} onSend={handleSendEmail} />
@@ -11055,16 +11707,18 @@ if (appState === 'dashboard' && !authReady) {
 
       {/* Logo + Company Name */}
       <div className="flex items-center gap-2 flex-shrink-0">
-        {companyDetails?.logoUrl ? (
+                {companyDetails?.logoUrl ? (
           <img
             src={companyDetails.logoUrl}
             alt={companyName || 'Company Logo'}
             className="w-9 h-9 rounded-xl object-contain bg-white border border-slate-200 p-1 shadow-sm"
           />
         ) : (
-          <div className="bg-gradient-to-tr from-purple-600 to-indigo-500 p-2 rounded-xl shadow-sm">
-            <Truck className="text-white w-5 h-5" strokeWidth={2.5} />
-          </div>
+          <img 
+            src="/nexdray-logo.png" 
+            alt="NexDray Logo" 
+            className="w-10 h-10 object-contain" 
+          />
         )}
         <h1
           className="text-sm font-bold text-slate-800 tracking-tight leading-tight truncate max-w-[180px]"
@@ -11455,6 +12109,14 @@ if (appState === 'dashboard' && !authReady) {
               >
                 📦 Container Board
               </button>
+                            {/* ✅ NEW: Pop Out Container Board in a new tab */}
+              <button
+                onClick={() => window.open('/container-board', '_blank', 'noopener')}
+                className="px-4 py-2 rounded-xl font-bold text-sm transition-all bg-blue-50 text-blue-600 border border-blue-200 hover:bg-blue-100 flex items-center gap-2 shadow-sm"
+                title="Open Container Board in a new tab"
+              >
+                <ExternalLink className="w-4 h-4" /> Pop Out Board
+              </button>
               {!showContainerBoard && !showDispatchBoard && !showTomorrowDispatchBoard && (
                 !loadBulkDeleteMode ? (
                   <button
@@ -11775,6 +12437,13 @@ if (appState === 'dashboard' && !authReady) {
     setFeedback={setCopyFeedback}
     isAdmin={isAdmin}
     isDispatcher={isDispatcher}
+    savedOwnerOpRates={savedOwnerOpRates}             // ✅ ADD THIS
+    onDeleteOwnerOpRate={confirmDeleteOwnerOpRate}    // ✅ ADD THIS
+    newOwnerOpRate={newOwnerOpRate}                   // ✅ ADD THIS
+    setNewOwnerOpRate={setNewOwnerOpRate}             // ✅ ADD THIS
+    onAddOwnerOpRate={handleAddOwnerOpRate}           // ✅ ADD THIS
+    onImportOwnerOpRates={handleImportOwnerOpRates} // ✅ ADD THIS
+    onUpdateOwnerOpRate={handleUpdateOwnerOpRate} // ✅ ADD THIS
   />
 )}
 
@@ -11818,18 +12487,19 @@ if (appState === 'dashboard' && !authReady) {
       )}
 
             {activeTab === 'invoices' && (
-        <InvoicesModule
-  companyId={companyId}
-  companyName={companyName}
-  companyDetails={companyDetails}
-  companyLocations={companyLocations}
-  setFeedback={setCopyFeedback}
-  userEmail={userEmail}
-  pendingLoadId={pendingInvoiceLoadId}
-  onPendingLoadConsumed={() => setPendingInvoiceLoadId(null)}
-  onEditLoad={handleEdit} // ✅ ADD THIS LINE
-/>
-      )}
+  <InvoicesModule
+    companyId={companyId}
+    companyName={companyName}
+    companyDetails={companyDetails}
+    companyLocations={companyLocations}
+    setFeedback={setCopyFeedback}
+    userEmail={userEmail}
+    userRole={userRole} // ✅ ADD THIS LINE
+    pendingLoadId={pendingInvoiceLoadId}
+    onPendingLoadConsumed={() => setPendingInvoiceLoadId(null)}
+    onEditLoad={handleEdit} 
+  />
+)}
 
       {activeTab === 'exportBatches' && (
         <ExportBatchesModule
@@ -11892,6 +12562,7 @@ if (appState === 'dashboard' && !authReady) {
           companyName={companyName}           
           companyDetails={companyDetails}     
           downloadDocument={downloadDocument}  // ✅ ADD THIS LINE
+          savedOwnerOpRates={savedOwnerOpRates}        // ✅ ADD THIS
         />
             </div>
     </ErrorBoundary>

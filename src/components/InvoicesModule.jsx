@@ -8,7 +8,7 @@ import {
 } from 'lucide-react';
 import {
   collection, query, onSnapshot, where, orderBy, getDocs,
-  doc, updateDoc, addDoc, deleteDoc, getDoc, limit, setDoc
+  doc, updateDoc, addDoc, deleteDoc, getDoc, limit, setDoc, runTransaction
 } from 'firebase/firestore';
 import { getFunctions, httpsCallable } from 'firebase/functions';
 import { db } from '../firebase';
@@ -112,7 +112,7 @@ const buildInvoiceHTML = (invoice, companyName, companyDetails, locationAddress,
             ${companyDetails?.phone ? `<div style="font-size: 12px; color: #4b5563;">Tel: ${companyDetails.phone}</div>` : ''}
             ${companyDetails?.email ? `<div style="font-size: 12px; color: #4b5563;">${companyDetails.email}</div>` : ''}
           </td>
-          <!-- Right side: Logo (Increased Size) -->
+          <!-- Right side: Logo -->
           <td style="vertical-align: top; text-align: right; width: 250px;">
             ${companyDetails?.logoUrl ? `<img src="${companyDetails.logoUrl}" style="max-height: 90px; max-width: 240px; object-fit: contain; display: block; margin-left: auto; border: none;" alt="Logo" crossorigin="anonymous" />` : ''}
           </td>
@@ -150,7 +150,7 @@ const buildInvoiceHTML = (invoice, companyName, companyDetails, locationAddress,
               <tr><td style="padding: 4px 0; text-align: right; font-weight: 900;">PO:</td><td style="padding: 4px 0; text-align: right;">${invoice.poNumber || '—'}</td></tr>
               <tr><td style="padding: 4px 0; text-align: right; font-weight: 900;">Due date:</td><td style="padding: 4px 0; text-align: right;">${invoice.dueDate || '—'}</td></tr>
             </table>
-                        <!-- ADD THIS HERE -->
+            
             <div style="margin-top: 20px; border: 2px solid #111827; padding: 10px 15px; display: flex; justify-content: space-between; align-items: center; background: #f9fafb; border-radius: 4px;">
               <span style="font-size: 12px; font-weight: 900; color: #4b5563;">Amount due:</span>
               <span style="font-size: 16px; font-weight: 900;">${invoice.currency || 'CAD'} $ ${safeFloat(invoice.total).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
@@ -175,7 +175,7 @@ const buildInvoiceHTML = (invoice, companyName, companyDetails, locationAddress,
         </tbody>
       </table>
 
-      <!-- 4. TOTALS & AMOUNT DUE (Anchored properly at the bottom) -->
+      <!-- 4. TOTALS -->
       <table style="width: 100%; margin-top: 20px;">
         <tr>
           <td style="width: 55%;"></td>
@@ -190,13 +190,11 @@ const buildInvoiceHTML = (invoice, companyName, companyDetails, locationAddress,
                 <td style="padding: 6px 0; text-align: right;">${currencySymbol}${safeFloat(invoice.total).toFixed(2)}</td>
               </tr>
             </table>
-
-            
           </td>
         </tr>
       </table>
 
-      <!-- 5. FOOTER NOTES -->
+      <!-- 5. FOOTER -->
       <table style="width: 100%; margin-top: 50px; padding-top: 20px; border-top: 1px solid #e5e7eb; font-size: 10px;">
         <tr>
           <td style="width: 45%; vertical-align: top;">
@@ -225,7 +223,7 @@ const generateInvoicePDFBlob = async (invoice, companyName, companyDetails, loca
   const opt = {
     margin: 0.4,
     image: { type: 'jpeg', quality: 0.85 },
-    html2canvas: { scale: 2, useCORS: true, logging: false, backgroundColor: '#ffffff' }, // Increased scale for sharper text
+    html2canvas: { scale: 2, useCORS: true, logging: false, backgroundColor: '#ffffff' },
     jsPDF: { unit: 'in', format: 'letter', orientation: 'portrait' },
     pagebreak: { mode: ['avoid-all', 'css'] },
   };
@@ -240,10 +238,12 @@ const InvoicesModule = ({
   companyLocations = [],
   setFeedback,
   userEmail,
+  userRole,
   pendingLoadId,
   onPendingLoadConsumed,
   onEditLoad,
 }) => {
+  const canManage = ['owner', 'admin', 'accounting'].includes(userRole);
   const [invoices, setInvoices] = useState([]);
   const [loads, setLoads] = useState([]);
   const [customers, setCustomers] = useState([]);
@@ -422,15 +422,19 @@ const InvoicesModule = ({
 
     try {
       const counterRef = doc(db, 'companies', companyId, 'counters', 'invoices');
-      let counterSnap = await getDoc(counterRef);
       let nextSeq = 7944;
-      if (counterSnap.exists()) {
-        const data = counterSnap.data();
-        nextSeq = (data.lastNumber || 7943) + 1;
-        await updateDoc(counterRef, { lastNumber: nextSeq, updatedAt: new Date().toISOString() });
-      } else {
-        await setDoc(counterRef, { lastNumber: nextSeq, createdAt: new Date().toISOString() });
-      }
+
+      await runTransaction(db, async (transaction) => {
+        const counterDoc = await transaction.get(counterRef);
+        
+        if (counterDoc.exists()) {
+          const data = counterDoc.data();
+          nextSeq = (data.lastNumber || data.sequence || 7943) + 1;
+          transaction.update(counterRef, { lastNumber: nextSeq, sequence: nextSeq, updatedAt: new Date().toISOString() });
+        } else {
+          transaction.set(counterRef, { lastNumber: nextSeq, sequence: nextSeq, createdAt: new Date().toISOString() });
+        }
+      });
 
       const items = (load.revenueItems || []).map(item => ({
         item: item.item || 'Service',
@@ -453,6 +457,11 @@ const InvoicesModule = ({
 
       const customer = customers.find(c => c.name === load.customerName);
 
+      if (!customer || !customer.accountingEmail || !customer.accountingEmail.trim()) {
+        setFeedback?.('❌ Customer is missing an Accounting Email. Please add it in the Address Book (Customers tab) before generating an invoice.');
+        return;
+      }
+
       const terminationLeg = (load.legs || []).find(l => l.legType === 'termination');
       const calculatedReturnDate = terminationLeg?.legDate || load.returnDate || '';
 
@@ -465,7 +474,7 @@ const InvoicesModule = ({
         containerNo: load.containerNo || 'N/A',
         workOrderNo: load.workOrderNo || 'N/A',
         customerName: load.customerName || 'N/A',
-        customerEmail: customer?.accountingEmail || customer?.email || load.customerEmail || '',
+        customerEmail: customer.accountingEmail.trim(),
         customerAddress: customer?.address || load.customerAddress || '',
         billTo: customer?.name || load.customerName || 'N/A',
         salesRep: userEmail || 'N/A',
@@ -619,7 +628,7 @@ const InvoicesModule = ({
 
     const toList = (inv.customerEmail || '').split(',').map(s => s.trim()).filter(Boolean);
     if (toList.length === 0) {
-      throw new Error(`No customer email for invoice #${inv.invoiceNumber}`);
+      throw new Error(`No accounting email on file for ${inv.customerName}. Please add it in the Address Book.`);
     }
 
     const subject = `Invoice: ${inv.invoiceNumber}, Container: ${inv.containerNo}, Ref #: ${inv.customerRefNo || 'N/A'}`;
@@ -809,13 +818,15 @@ const InvoicesModule = ({
           </h2>
           <p className="text-sm text-slate-500">Manage all customer invoices</p>
         </div>
-        <button
-          onClick={() => setShowNewModal(true)}
-          className="flex items-center gap-2 bg-blue-600 text-white px-5 py-2.5 rounded-xl font-bold shadow-lg hover:bg-blue-700 transition-all active:scale-95"
-        >
-          <Plus className="w-5 h-5" />
-          Create Invoice
-        </button>
+        {canManage && (
+          <button
+            onClick={() => setShowNewModal(true)}
+            className="flex items-center gap-2 bg-blue-600 text-white px-5 py-2.5 rounded-xl font-bold shadow-lg hover:bg-blue-700 transition-all active:scale-95"
+          >
+            <Plus className="w-5 h-5" />
+            Create Invoice
+          </button>
+        )}
       </div>
 
       {/* STATS */}
@@ -1105,13 +1116,15 @@ const InvoicesModule = ({
                     </td>
                     <td className="px-4 py-3">
                       <div className="flex items-center justify-center gap-1">
-                        <button
-                          onClick={(e) => { e.stopPropagation(); setSelectedInvoice(inv); }}
-                          className="p-1.5 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded-lg"
-                          title="Edit"
-                        >
-                          <Edit3 className="w-3.5 h-3.5" />
-                        </button>
+                        {canManage && (
+                          <button
+                            onClick={(e) => { e.stopPropagation(); setSelectedInvoice(inv); }}
+                            className="p-1.5 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded-lg"
+                            title="Edit"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                         <button
                           onClick={(e) => { e.stopPropagation(); setEmailInvoice(inv); setShowEmailModal(true); }}
                           className="p-1.5 text-blue-500 hover:bg-blue-50 rounded-lg"
@@ -1119,13 +1132,15 @@ const InvoicesModule = ({
                         >
                           <Mail className="w-3.5 h-3.5" />
                         </button>
-                        <button
-                          onClick={(e) => { e.stopPropagation(); handleDeleteInvoice(inv); }}
-                          className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg"
-                          title="Delete"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        {canManage && (
+                          <button
+                            onClick={(e) => { e.stopPropagation(); handleDeleteInvoice(inv); }}
+                            className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg"
+                            title="Delete"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -1153,6 +1168,7 @@ const InvoicesModule = ({
           onSave={handleSaveInvoice}
           onClose={() => setSelectedInvoice(null)}
           onEmail={(inv) => { setSelectedInvoice(null); setEmailInvoice(inv); setShowEmailModal(true); }}
+          canEdit={canManage}
         />
       )}
 
@@ -1313,7 +1329,7 @@ const NewInvoiceModal = ({ loads, invoices, onClose, onCreate }) => {
 };
 
 // ========== INVOICE DETAIL MODAL ==========
-const InvoiceDetailModal = ({ invoice, customers, onSave, onClose, onEmail }) => {
+const InvoiceDetailModal = ({ invoice, customers, onSave, onClose, onEmail, canEdit = true }) => {
   const [data, setData] = useState({ ...invoice });
   const [activeTab, setActiveTab] = useState('items');
   const [saving, setSaving] = useState(false);
@@ -1693,15 +1709,25 @@ const InvoiceDetailModal = ({ invoice, customers, onSave, onClose, onEmail }) =>
             onClick={onClose}
             className="flex-1 py-3 border-2 border-slate-200 rounded-xl font-bold text-slate-500 hover:bg-slate-50"
           >
-            Cancel
+            {canEdit ? 'Cancel' : 'Close'}
           </button>
-          <button
-            onClick={handleSave}
-            disabled={saving}
-            className="flex-[2] py-3 bg-blue-600 text-white rounded-xl font-bold hover:bg-blue-700 disabled:opacity-50 flex items-center justify-center gap-2"
-          >
-            {saving ? <><Loader2 className="w-4 h-4 animate-spin" /> Saving...</> : 'Save Invoice'}
-          </button>
+          
+          {canEdit ? (
+            <button
+              onClick={handleSave}
+              disabled={saving}
+              className="flex-[2] py-3 bg-blue-600 text-white rounded-xl font-bold hover:bg-blue-700 disabled:opacity-50 flex items-center justify-center gap-2"
+            >
+              {saving ? <><Loader2 className="w-4 h-4 animate-spin" /> Saving...</> : 'Save Invoice'}
+            </button>
+          ) : (
+            <button
+              onClick={() => onEmail(data)}
+              className="flex-[2] py-3 bg-green-600 text-white rounded-xl font-bold hover:bg-green-700 flex items-center justify-center gap-2"
+            >
+              <Mail className="w-4 h-4" /> Email Invoice
+            </button>
+          )}
         </div>
       </div>
     </div>
@@ -1739,7 +1765,7 @@ const EmailInvoiceModal = ({ invoice, companyId, companyName, companyDetails, co
     }
   }, [invoice.loadId, companyId]);
 
-  // ✅ NEW: Preview Invoice PDF on the fly
+  // ✅ Preview Invoice PDF on the fly
   const handlePreviewInvoice = async () => {
     setPreviewLoading(true);
     try {
@@ -1765,8 +1791,66 @@ const EmailInvoiceModal = ({ invoice, companyId, companyName, companyDetails, co
     }
   };
 
+  // ✅ NEW: Download Invoice PDF
+  const handleDownloadInvoice = async () => {
+    setPreviewLoading(true);
+    try {
+      let locationAddress = null;
+      if (invoice.locationId) {
+        const loc = companyLocations.find(l => l.id === invoice.locationId);
+        if (loc) {
+          locationAddress = [loc.name, loc.address, loc.city, loc.province, loc.postalCode].filter(Boolean).join(', ');
+        }
+      }
+      if (!locationAddress) {
+        locationAddress = [companyDetails?.address, companyDetails?.city, companyDetails?.postalCode].filter(Boolean).join(', ');
+      }
+
+      const pdfBlob = await generateInvoicePDFBlob(invoice, companyName, companyDetails, locationAddress);
+      const url = URL.createObjectURL(pdfBlob);
+      
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `Invoice_${invoice.invoiceNumber}.pdf`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      console.error('Download error:', err);
+      setFeedback?.('❌ Failed to download invoice');
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+    // ✅ NEW: Generic helper to force download with a specific filename (bypasses cross-origin limits)
+  const downloadFile = async (url, filename) => {
+    try {
+      setPreviewLoading(true); // Reusing the loading state
+      const response = await fetch(url);
+      const blob = await response.blob();
+      const blobUrl = window.URL.createObjectURL(blob);
+      
+      const link = document.createElement('a');
+      link.href = blobUrl;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      
+      window.URL.revokeObjectURL(blobUrl);
+    } catch (error) {
+      console.error("Download failed:", error);
+      setFeedback?.("❌ Failed to download file");
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
   const handleSend = async () => {
-    if (!to.trim()) { setFeedback?.('❌ Please enter recipient email'); return; }
+    if (!to.trim()) { setFeedback?.('❌ Please enter recipient email. Customer is missing an Accounting Email.'); return; }
 
     setSending(true);
     try {
@@ -1865,7 +1949,16 @@ const EmailInvoiceModal = ({ invoice, companyId, companyName, companyDetails, co
             <X className="w-5 h-5" />
           </button>
         </div>
+
         <div className="flex-1 overflow-y-auto p-6 space-y-4">
+          {/* Warning if email is missing */}
+          {!invoice.customerEmail && (
+            <div className="bg-red-50 border border-red-200 text-red-700 text-xs p-3 rounded-xl font-bold flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              This customer does not have an Accounting Email saved. Please type one below or update the Customer in the Address Book.
+            </div>
+          )}
+          
           <div className="bg-blue-50 border border-blue-200 rounded-xl p-3 text-xs text-blue-700">
             <strong>From:</strong> {companyDetails?.email || 'Your configured accounting email'}
             <div className="text-[10px] mt-1">Configured in Settings → Email Setup</div>
@@ -1918,46 +2011,73 @@ const EmailInvoiceModal = ({ invoice, companyId, companyName, companyDetails, co
             />
           </div>
 
-          {/* ✅ NEW: Attachment Checkboxes with View Links */}
+          {/* ATTACHMENTS SECTION */}
           <div className="bg-slate-50 border border-slate-200 rounded-xl p-4">
             <h3 className="text-xs font-black text-slate-700 uppercase mb-3">Attachments</h3>
             {fetchingDocs ? (
-              <div className="flex items-center text-xs text-slate-500"><Loader2 className="w-4 h-4 mr-2 animate-spin" /> Checking for documents...</div>
+              <div className="flex items-center text-xs text-slate-500">
+                <Loader2 className="w-4 h-4 mr-2 animate-spin" /> Checking for documents...
+              </div>
             ) : (
               <div className="space-y-3">
                 
                 {/* 1. Invoice */}
-                <div className="flex items-center justify-between">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <label className="flex items-center gap-3 cursor-pointer">
                     <input type="checkbox" checked={attachInvoice} onChange={(e) => setAttachInvoice(e.target.checked)} className="w-4 h-4 accent-blue-600" />
                     <span className="text-sm font-bold text-slate-700">📄 Invoice PDF (Auto-generated)</span>
                   </label>
-                  <button 
-                    type="button" 
-                    onClick={handlePreviewInvoice} 
-                    disabled={previewLoading}
-                    className="text-xs font-bold text-blue-600 hover:underline flex items-center gap-1"
-                  >
-                    {previewLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Eye className="w-3.5 h-3.5" />}
-                    Preview
-                  </button>
+                  <div className="flex items-center gap-3 pl-7 sm:pl-0">
+                    <button 
+                      type="button" 
+                      onClick={handlePreviewInvoice} 
+                      disabled={previewLoading}
+                      className="text-xs font-bold text-blue-600 hover:underline flex items-center gap-1"
+                    >
+                      {previewLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Eye className="w-3.5 h-3.5" />}
+                      View
+                    </button>
+                    <span className="text-slate-300">|</span>
+                    <button 
+                      type="button" 
+                      onClick={handleDownloadInvoice} 
+                      disabled={previewLoading}
+                      className="text-xs font-bold text-emerald-600 hover:underline flex items-center gap-1"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Download
+                    </button>
+                  </div>
                 </div>
                 
                 {/* 2. LC */}
                 {loadData?.loadConfirmation?.url ? (
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <label className="flex items-center gap-3 cursor-pointer">
                       <input type="checkbox" checked={attachLC} onChange={(e) => setAttachLC(e.target.checked)} className="w-4 h-4 accent-blue-600" />
                       <span className="text-sm font-bold text-slate-700">📎 Load Confirmation (LC)</span>
                     </label>
-                    <a 
-                      href={loadData.loadConfirmation.url} 
-                      target="_blank" 
-                      rel="noreferrer" 
-                      className="text-xs font-bold text-blue-600 hover:underline flex items-center gap-1"
-                    >
-                      <Eye className="w-3.5 h-3.5" /> View
-                    </a>
+                    <div className="flex items-center gap-3 pl-7 sm:pl-0">
+                      <a 
+                        href={loadData.loadConfirmation.url} 
+                        target="_blank" 
+                        rel="noreferrer" 
+                        className="text-xs font-bold text-blue-600 hover:underline flex items-center gap-1"
+                      >
+                        <Eye className="w-3.5 h-3.5" /> View
+                      </a>
+                      <span className="text-slate-300">|</span>
+                                            <button 
+                        type="button"
+                        onClick={() => downloadFile(
+                          loadData.loadConfirmation.url, 
+                          loadData.loadConfirmation.name || `Load_Confirmation_${invoice.containerNo}.pdf`
+                        )}
+                        className="text-xs font-bold text-emerald-600 hover:underline flex items-center gap-1"
+                      >
+                        <Download className="w-3.5 h-3.5" /> Download
+                      </button>
+                    </div>
                   </div>
                 ) : (
                   <div className="text-xs text-slate-400 italic pl-7">No Load Confirmation found</div>
@@ -1965,19 +2085,32 @@ const EmailInvoiceModal = ({ invoice, companyId, companyName, companyDetails, co
 
                 {/* 3. POD */}
                 {loadData?.signedPodDoc?.url ? (
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <label className="flex items-center gap-3 cursor-pointer">
                       <input type="checkbox" checked={attachPOD} onChange={(e) => setAttachPOD(e.target.checked)} className="w-4 h-4 accent-blue-600" />
                       <span className="text-sm font-bold text-slate-700">✍️ Signed Proof of Delivery (POD)</span>
                     </label>
-                    <a 
-                      href={loadData.signedPodDoc.url} 
-                      target="_blank" 
-                      rel="noreferrer" 
-                      className="text-xs font-bold text-blue-600 hover:underline flex items-center gap-1"
-                    >
-                      <Eye className="w-3.5 h-3.5" /> View
-                    </a>
+                    <div className="flex items-center gap-3 pl-7 sm:pl-0">
+                      <a 
+                        href={loadData.signedPodDoc.url} 
+                        target="_blank" 
+                        rel="noreferrer" 
+                        className="text-xs font-bold text-blue-600 hover:underline flex items-center gap-1"
+                      >
+                        <Eye className="w-3.5 h-3.5" /> View
+                      </a>
+                      <span className="text-slate-300">|</span>
+                                            <button 
+                        type="button"
+                        onClick={() => downloadFile(
+                          loadData.signedPodDoc.url, 
+                          loadData.signedPodDoc.name || `POD_${invoice.containerNo}.pdf`
+                        )}
+                        className="text-xs font-bold text-emerald-600 hover:underline flex items-center gap-1"
+                      >
+                        <Download className="w-3.5 h-3.5" /> Download
+                      </button>
+                    </div>
                   </div>
                 ) : (
                   <div className="text-xs text-slate-400 italic pl-7">No Signed POD found</div>
@@ -1987,6 +2120,8 @@ const EmailInvoiceModal = ({ invoice, companyId, companyName, companyDetails, co
             )}
           </div>
         </div>
+
+        {/* MODAL FOOTER */}
         <div className="p-4 border-t flex gap-3">
           <button
             onClick={onClose}

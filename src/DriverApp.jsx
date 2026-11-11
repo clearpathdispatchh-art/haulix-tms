@@ -301,6 +301,7 @@ const DriverApp = () => {
   // Login state
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false); // ✅ ADD THIS LINE
   const [authError, setAuthError] = useState('');
   const [authLoading, setAuthLoading] = useState(false);
   
@@ -1121,75 +1122,106 @@ const handlePODSubmit = async () => {
 // ========== LOGIN SCREEN ==========
 if (!driverProfile) {
   return (
-    <div className="min-h-screen bg-blue-50 flex items-center justify-center p-4">
-  <div className="bg-white rounded-3xl shadow-2xl p-8 max-w-md w-full">
-        <div className={`flex items-center justify-center gap-2 mb-4 text-xs font-bold ${isOnline ? 'text-green-600' : 'text-red-600'}`}>
-          {isOnline ? <><Wifi className="w-4 h-4" /> Online</> : <><WifiOff className="w-4 h-4" /> Offline</>}
-        </div>
+    <div className="min-h-screen bg-[#050814] flex items-center justify-center p-4 relative overflow-hidden font-sans">
+      
+      {/* ================= AMBIENT BACKGROUND GLOWS ================= */}
+            <div className="absolute top-[-10%] left-[-10%] w-[400px] h-[400px] bg-purple-600/20 blur-[120px] rounded-full pointer-events-none" />
+      <div className="absolute bottom-[-10%] right-[-10%] w-[400px] h-[400px] bg-indigo-600/20 blur-[120px] rounded-full pointer-events-none" />
+
+      {/* ================= MAIN LOGIN CARD ================= */}
+      <div className="bg-[#0D1117]/90 backdrop-blur-xl border border-slate-800 rounded-[32px] shadow-[0_0_50px_rgba(0,0,0,0.5)] p-8 max-w-md w-full relative z-10 animate-in fade-in zoom-in-95 duration-500">
         
-        <div className="text-center mb-8">
-          <div className="w-20 h-20 bg-blue-100 dark:bg-blue-900 rounded-2xl flex items-center justify-center mx-auto mb-4">
-            <Truck className="w-10 h-10 text-blue-600 dark:text-blue-400" />
+        {/* Online / Offline Status */}
+        <div className={`flex items-center justify-center gap-2 mb-6 text-[10px] font-black uppercase tracking-widest ${isOnline ? 'text-emerald-400' : 'text-red-400'}`}>
+          {isOnline ? <><Wifi className="w-3.5 h-3.5" /> Online</> : <><WifiOff className="w-3.5 h-3.5" /> Offline</>}
+        </div>
+
+                {/* Brand & Logo */}
+        <div className="text-center mb-10">
+                    {/* NEXDRAY Wordmark */}
+          <div className="flex items-center justify-center gap-3 mb-6">
+            <img 
+              src="/nexdray-logo.png" 
+              alt="NexDray Logo" 
+              className="w-12 h-12 object-contain drop-shadow-[0_0_15px_rgba(124,58,237,0.5)]" 
+            />
+            <span className="text-2xl font-black tracking-[0.15em] text-white">NEXDRAY</span>
           </div>
-          <h1 className="text-2xl font-black text-slate-800 dark:text-white">Driver Login</h1>
-          <p className="text-slate-500 dark:text-slate-400 text-sm mt-1">Sign in with your driver credentials</p>
+          
+          <h1 className="text-2xl font-black text-white tracking-tight">Driver Portal</h1>
+          <p className="text-sm text-slate-400 font-medium mt-1">Sign in with your driver credentials</p>
         </div>
-        
+
+        {/* Error Message */}
         {authError && (
-          <div className="p-3 bg-red-50 dark:bg-red-900/20 text-red-600 dark:text-red-400 rounded-xl text-sm font-bold mb-4 text-center flex items-center justify-center gap-2">
+          <div className="p-3 bg-red-500/10 border border-red-500/20 rounded-xl text-xs font-bold text-red-400 mb-6 text-center flex items-center justify-center gap-2">
             <AlertCircle size={16} />
             {authError}
           </div>
         )}
-        
-        <form onSubmit={handleLogin} className="space-y-4">
+
+        {/* Form */}
+        <form onSubmit={handleLogin} className="space-y-5">
+          
+          {/* Email Input */}
           <div>
-            <label className="block text-xs font-bold text-slate-500 dark:text-slate-400 mb-1">Email</label>
+            <label className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-2">Email Address</label>
             <div className="relative">
-              <User className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+              <User className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500" />
               <input 
                 type="email" 
                 value={email} 
                 onChange={(e) => setEmail(e.target.value)} 
                 placeholder="driver@company.com" 
-                className="w-full pl-10 pr-4 py-3 border border-slate-300 dark:border-slate-600 rounded-xl text-sm focus:ring-2 focus:ring-blue-500 dark:bg-slate-900 dark:text-white" 
+                className="w-full pl-11 pr-4 py-3.5 bg-[#050814] border border-slate-800 rounded-xl text-sm font-medium text-white placeholder:text-slate-600 focus:ring-2 focus:ring-blue-500/40 focus:border-blue-500 outline-none transition-all hover:border-slate-700" 
                 autoFocus
                 required
               />
             </div>
           </div>
           
+          {/* Password Input */}
           <div>
-            <label className="block text-xs font-bold text-slate-500 dark:text-slate-400 mb-1">Password</label>
+            <label className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-2">Password</label>
             <div className="relative">
-              <Lock className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+              <Lock className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500" />
               <input 
-                type="password" 
+                type={showPassword ? "text" : "password"} 
                 value={password} 
                 onChange={(e) => setPassword(e.target.value)} 
                 placeholder="••••••••" 
-                className="w-full pl-10 pr-4 py-3 border border-slate-300 dark:border-slate-600 rounded-xl text-sm focus:ring-2 focus:ring-blue-500 dark:bg-slate-900 dark:text-white" 
+                className="w-full pl-11 pr-12 py-3.5 bg-[#050814] border border-slate-800 rounded-xl text-sm font-medium text-white placeholder:text-slate-600 focus:ring-2 focus:ring-blue-500/40 focus:border-blue-500 outline-none transition-all hover:border-slate-700" 
                 required
               />
+              <button 
+                type="button" 
+                onClick={() => setShowPassword(!showPassword)} 
+                className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-300 transition-colors"
+              >
+                {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+              </button>
             </div>
           </div>
           
+          {/* Submit Button */}
           <button 
             type="submit" 
             disabled={authLoading || !email || !password}
-            className="w-full py-3 bg-blue-600 text-white rounded-xl font-bold text-sm hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 transition-colors"
-          >
+className="w-full mt-2 py-4 bg-gradient-to-r from-violet-600 to-purple-600 hover:from-violet-500 hover:to-purple-500 text-white rounded-xl font-bold text-sm tracking-wide transition-all shadow-[0_0_20px_rgba(124,58,237,0.3)] hover:shadow-[0_0_30px_rgba(124,58,237,0.5)] disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"          >
             {authLoading ? (
               <><Loader2 size={18} className="animate-spin" /> Signing in...</>
             ) : (
-              <><LogOut size={18} className="rotate-180" /> Sign In</>
+              <><LogOut size={18} className="rotate-180" /> Sign In to Workspace</>
             )}
           </button>
         </form>
         
-        <p className="text-center text-xs text-slate-400 mt-6">
-          Contact your dispatcher if you need an account
-        </p>
+        {/* Footer */}
+        <div className="mt-8 text-center border-t border-slate-800/50 pt-6">
+          <p className="text-xs text-slate-500 font-medium">
+            Contact your dispatcher if you need an account
+          </p>
+        </div>
       </div>
     </div>
   );
@@ -1393,9 +1425,10 @@ ROUTING:
 🏁 To: ${leg?.to || 'N/A'}
 
 DRIVER INFO:
-👤 Driver: ${leg?.driverName || 'TBD'}
-🚛 Truck: ${leg?.truckNo || 'TBD'}
----------------------------</span>`;
+Driver: ${leg?.driverName || 'TBD'}
+Truck: ${leg?.truckNo || 'TBD'}
+${leg?.notes ? `\nNotes: ${leg.notes}` : ''}
+---------------------------`;
       })()}
     </div>
   </div>
@@ -1464,6 +1497,14 @@ DRIVER INFO:
                             <ArrowRight size={16} />
                             <Flag size={16} className="text-red-600" /><span className="font-medium">{formatLocation(leg.to)}</span>
                           </div>
+                          {leg.notes && (
+  <div className="mt-2 bg-yellow-50 border border-yellow-200 rounded-lg p-2.5">
+    <div className="text-[10px] font-black text-yellow-800 uppercase mb-1 flex items-center gap-1">
+      <MessageSquare size={12} /> Driver Instructions
+    </div>
+    <div className="text-xs font-medium text-yellow-900 whitespace-pre-wrap">{leg.notes}</div>
+  </div>
+)}
                           <div className="bg-slate-50 dark:bg-slate-900 rounded-lg p-2 mt-2 text-xs flex justify-between">
                             <span>👤 {leg.driverName || 'N/A'}</span><span>🚛 {leg.truckNo || 'N/A'}</span>
                           </div>

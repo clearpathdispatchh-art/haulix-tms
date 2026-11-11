@@ -467,6 +467,12 @@ exports.sendInvoiceEmail = onCall(
       throw new HttpsError("permission-denied", "Access denied.");
     }
 
+    // ✅ NEW: Explicitly allow Customer Service to send invoices
+    const allowedRoles = ['owner', 'admin', 'accounting', 'customer_service'];
+    if (!allowedRoles.includes(userDoc.data().role)) {
+      throw new HttpsError("permission-denied", "Your role is not authorized to send invoices.");
+    }
+
     // Get SMTP credentials
     const creds = await getCompanySMTPCredentials(targetCompanyId);
     if (!creds) {

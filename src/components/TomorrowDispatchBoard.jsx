@@ -200,6 +200,45 @@ const getActiveDriver = (legs, workType, container) => {
   return { driverName: '', truckNo: '' };
 };
 
+// ✅ NEW: Determines the exact physical location of the container based on completed legs
+const getStagedLocation = (container) => {
+  const legs = container.legs || [];
+  
+  // 1. If it's already dropped at the final customer and ready for pickup
+  if (container.isReadyForPickup) return 'At Customer (Ready)';
+  
+  // 2. Find the most recently completed leg
+  const completedLegs = legs.filter(l => l.status === 'Completed' || l.status === 'Delivered');
+  if (completedLegs.length > 0) {
+    // Sort by date to ensure we get the latest one
+    const latestLeg = [...completedLegs].sort((a, b) => new Date(b.legDate || 0) - new Date(a.legDate || 0))[0];
+    
+    // If the latest leg was a delivery to the customer, it's at the customer
+    if (latestLeg.legType === 'delivery' || latestLeg.legType === 'drop') {
+      return 'At Customer';
+    }
+    
+    // Otherwise, it's sitting at the drop location of that leg
+    const locName = latestLeg.to?.split(' - ')[0] || 'Unknown Location';
+    
+    // ✅ NEW SMART LOGIC: If the location name contains 'yard' or 'depot', it's YOUR yard.
+    const locLower = locName.toLowerCase();
+    if (locLower.includes('yard') || locLower.includes('depot')) {
+      return 'Ready in Yard';
+    }
+    
+    // If it's a third-party location (like Air and Ocean), mark it as Staged
+    return `Staged: ${locName}`;
+  }
+
+  // 3. Fallbacks if no legs are completed yet
+  if (container.isInYard) return 'Ready in Yard';
+  if (container.isGrounded) return 'Staged: Terminal';
+  
+  return 'Pending';
+};
+
+
 const getWorkType = (container, selectedDateStr) => {
   if (!selectedDateStr) selectedDateStr = getTomorrowDateString();
 
@@ -423,7 +462,7 @@ const TomorrowDispatchBoard = ({
     let filtered = [...containers];
 
     filtered = filtered.filter(c => {
-      const isFinished =
+            const isFinished =
         c.isTerminated ||
         c.status === 'Completed' ||
         c.status === 'Paid' ||
@@ -431,6 +470,19 @@ const TomorrowDispatchBoard = ({
         c.status === 'Ready for Billing';
 
       if (isFinished) return false;
+
+      // ✅ NEW: Hide from Tomorrow's Board if it's in the yard but the appointment is LATER than tomorrow
+      if (c.isInYard && c.appointmentDate && !isSameDay(c.appointmentDate, tomorrowDate)) {
+        const hasActiveActionToday = (c.legs || []).some(l => 
+          isSameDay(l.legDate, tomorrowDate) && 
+          l.legType !== 'prepull' && 
+          l.status !== 'Completed' && 
+          l.status !== 'Delivered'
+        );
+        if (!hasActiveActionToday && !c.isReadyForPickup) {
+          return false; // Hide it
+        }
+      }
 
       const isBackdated = c.workType === WORK_TYPES.BACKDATE_DROPPED;
       const isPending = c.workType === WORK_TYPES.PENDING_FOLLOWUP;
@@ -447,7 +499,7 @@ const TomorrowDispatchBoard = ({
       } else if (boardTab === 'followup') {
         if (!isBackdated && !isPending) return false;
       } else {
-        if (isBackdated || isPending) return false; // Active Deliveries tab
+        if (isBackdated || isPending || c.hasMissedPrepull) return false; // Active Deliveries tab
       }
 
       // Event Check for Tomorrow
@@ -491,7 +543,7 @@ const TomorrowDispatchBoard = ({
     if (advancedFilters.terminal) filtered = filtered.filter(c => c.terminal?.toLowerCase().includes(advancedFilters.terminal.toLowerCase()));
     if (advancedFilters.customer) filtered = filtered.filter(c => c.customerName?.toLowerCase().includes(advancedFilters.customer.toLowerCase()));
 
-    filtered.sort((a, b) => {
+        filtered.sort((a, b) => {
       if (boardTab === 'drivers') {
         const driverA = a.driverName || '';
         const driverB = b.driverName || '';
@@ -499,9 +551,25 @@ const TomorrowDispatchBoard = ({
         if (driverA > driverB) return 1;
         return 0;
       }
+      
       let valA, valB;
       switch (sortField) {
-        case 'appointmentDate': valA = a.appointmentDate || '9999-99-99'; valB = b.appointmentDate || '9999-99-99'; break;
+        case 'appointmentDate':
+          // ✅ NEW: Sort by Date first
+          const dateA = a.appointmentDate || '9999-99-99';
+          const dateB = b.appointmentDate || '9999-99-99';
+          
+          if (dateA !== dateB) {
+            return dateA.localeCompare(dateB) * (sortDirection === 'asc' ? 1 : -1);
+          }
+          
+          // ✅ NEW: If dates are the same, sort by Appointment Time
+          // If time is empty or TBD, push it to the end of the day (23:59)
+          const timeA = a.appointmentTime && a.appointmentTime !== 'TBD' ? a.appointmentTime : '23:59';
+          const timeB = b.appointmentTime && b.appointmentTime !== 'TBD' ? b.appointmentTime : '23:59';
+          
+          return timeA.localeCompare(timeB) * (sortDirection === 'asc' ? 1 : -1);
+          
         case 'containerNo': valA = a.containerNo || ''; valB = b.containerNo || ''; break;
         case 'customerName': valA = a.customerName || ''; valB = b.customerName || ''; break;
         default: valA = a[sortField] || ''; valB = b[sortField] || '';
@@ -538,29 +606,23 @@ const TomorrowDispatchBoard = ({
     const isBackdated = container.workType === WORK_TYPES.BACKDATE_DROPPED;
     const isPending = container.workType === WORK_TYPES.PENDING_FOLLOWUP;
     const isPrepullWarning = container.hasMissedPrepull;
+    const stagedLocation = getStagedLocation(container); // ✅ Call our new helper
     const rvAlert = getRvAlert(container);
 
-    // ✅ Get accurate drop date from completed legs
-    const completedLegs = (container.legs || []).filter(l => l.status === 'Completed' || l.status === 'Delivered');
-    let actualDropDate = null;
+        // ✅ Get accurate drop date ONLY from completed drop/delivery legs
+    const completedDropLeg = (container.legs || []).find(l => 
+      (l.legType === 'delivery' || l.legType === 'drop' || l.legType === 'stopoff' || l.legType === 'live') && 
+      (l.status === 'Completed' || l.status === 'Delivered')
+    );
     
-    if (completedLegs.length > 0) {
-      const dropLeg = completedLegs.find(l => 
-        (l.legType === 'delivery' || l.legType === 'drop' || l.legType === 'stopoff' || l.legType === 'live')
-      );
-      const targetLeg = dropLeg || completedLegs[completedLegs.length - 1];
-      actualDropDate = targetLeg.legDate;
-    }
+    let actualDropDate = completedDropLeg?.legDate || container.deliveryDate || container.appointmentDate || container.updatedAt;
     
-    if (!actualDropDate) {
-      actualDropDate = container.deliveryDate || container.appointmentDate || container.updatedAt;
-    }
-
     if (actualDropDate && typeof actualDropDate === 'string' && actualDropDate.includes('T')) {
       actualDropDate = actualDropDate.split('T')[0];
     }
 
-    const isDropped = container.isDroppedAtCustomer || container.isDelivered || isPending || isBackdated || completedLegs.length > 0;
+    const hasCompletedDropLeg = !!completedDropLeg;
+    const isDropped = container.isDroppedAtCustomer || container.isDelivered || isPending || isBackdated || hasCompletedDropLeg;
     const isDroppedToday = isDropped && actualDropDate && isSameDay(actualDropDate, getTodayDate());
     const isDroppedPast = isDropped && actualDropDate && !isSameDay(actualDropDate, getTodayDate());
     
@@ -591,8 +653,10 @@ const TomorrowDispatchBoard = ({
             <span className="text-[8px] font-black text-orange-900 bg-orange-100 px-1 py-0.5 rounded border border-orange-300 shadow-sm">
               Dropped
             </span>
-          ) : container.isInYard ? (
-            <span className="text-[8px] font-black text-blue-600 bg-blue-50 px-1 py-0.5 rounded border border-blue-200">Ready in Yard</span>
+                    ) : container.isInYard ? (
+            <span className="text-[8px] font-black text-indigo-700 bg-indigo-50 px-1 py-0.5 rounded border border-indigo-200 truncate max-w-[140px]" title={stagedLocation}>
+              {stagedLocation}
+            </span>
           ) : container.workType === WORK_TYPES.PREPULL ? (
             <span className="text-[8px] font-black text-purple-600 bg-purple-50 px-1 py-0.5 rounded border border-purple-200">Pre-Pull</span>
           ) : null}
@@ -785,27 +849,21 @@ const TomorrowDispatchBoard = ({
                     const workType = container.workType;
                     const style = STATUS_STYLES[workType] || STATUS_STYLES.scheduled;
                     const isPrepullWarning = container.hasMissedPrepull;
+                    const stagedLocation = getStagedLocation(container); // ✅ Call helper here too
 
-                    const completedLegs = (container.legs || []).filter(l => l.status === 'Completed' || l.status === 'Delivered');
-                    let actualDropDate = null;
+                                        const completedDropLeg = (container.legs || []).find(l => 
+                      (l.legType === 'delivery' || l.legType === 'drop' || l.legType === 'stopoff' || l.legType === 'live') && 
+                      (l.status === 'Completed' || l.status === 'Delivered')
+                    );
                     
-                    if (completedLegs.length > 0) {
-                      const dropLeg = completedLegs.find(l => 
-                        (l.legType === 'delivery' || l.legType === 'drop' || l.legType === 'stopoff' || l.legType === 'live')
-                      );
-                      const targetLeg = dropLeg || completedLegs[completedLegs.length - 1];
-                      actualDropDate = targetLeg.legDate;
-                    }
-                    
-                    if (!actualDropDate) {
-                      actualDropDate = container.deliveryDate || container.appointmentDate || container.updatedAt;
-                    }
+                    let actualDropDate = completedDropLeg?.legDate || container.deliveryDate || container.appointmentDate || container.updatedAt;
                     
                     if (actualDropDate && typeof actualDropDate === 'string' && actualDropDate.includes('T')) {
                       actualDropDate = actualDropDate.split('T')[0];
                     }
 
-                    const isDropped = container.isDroppedAtCustomer || container.isDelivered || workType === WORK_TYPES.PENDING_FOLLOWUP || workType === WORK_TYPES.BACKDATE_DROPPED || completedLegs.length > 0;
+                    const hasCompletedDropLeg = !!completedDropLeg;
+                    const isDropped = container.isDroppedAtCustomer || container.isDelivered || workType === WORK_TYPES.PENDING_FOLLOWUP || workType === WORK_TYPES.BACKDATE_DROPPED || hasCompletedDropLeg;
                     const isDroppedToday = isDropped && actualDropDate && isSameDay(actualDropDate, getTodayDate());
                     const isDroppedPast = isDropped && actualDropDate && !isSameDay(actualDropDate, getTodayDate());
 
@@ -826,9 +884,9 @@ const TomorrowDispatchBoard = ({
                             <span className={`px-3 py-1.5 rounded-full text-[10px] font-black border bg-orange-100 text-orange-900 border-orange-300 ml-1`}>
                               Dropped
                             </span>
-                          ) : container.isInYard && workType !== WORK_TYPES.TERMINATION && workType !== WORK_TYPES.COMPLETED ? (
-                            <span className={`px-3 py-1.5 rounded-full text-[10px] font-black border bg-blue-100 text-blue-800 border-blue-200 ml-1`}>
-                              Ready in Yard
+                                                    ) : container.isInYard && workType !== WORK_TYPES.TERMINATION && workType !== WORK_TYPES.COMPLETED ? (
+                            <span className={`px-3 py-1.5 rounded-full text-[10px] font-black border bg-indigo-100 text-indigo-800 border-indigo-200 ml-1 truncate max-w-[150px]`} title={stagedLocation}>
+                              {stagedLocation}
                             </span>
                           ) : (
                             <span className={`px-3 py-1.5 rounded-full text-[10px] font-black border ${style.badge} ml-1`}>
