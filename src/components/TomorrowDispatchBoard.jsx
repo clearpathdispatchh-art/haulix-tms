@@ -9,7 +9,7 @@ import {
   ChevronDown, AlertCircle, Loader2, Zap, CheckCircle2,
   Search, RefreshCw, Filter, Edit3, AlertTriangle, 
   AlertOctagon, Activity, History, Bell, Anchor, CheckCircle, Navigation,
-  CheckSquare, Square, X
+  CheckSquare, Square, X, ExternalLink // ✅ ADD THIS HERE
 } from 'lucide-react';
 
 // ========== CONSTANTS ==========
@@ -242,6 +242,7 @@ const getStagedLocation = (container) => {
 const getWorkType = (container, selectedDateStr) => {
   if (!selectedDateStr) selectedDateStr = getTomorrowDateString();
 
+  // 1. FINISHED FIRST
   if (container.isTerminated || container.status === 'Ready for Billing' || container.status === 'Completed') {
     return WORK_TYPES.COMPLETED;
   }
@@ -249,7 +250,28 @@ const getWorkType = (container, selectedDateStr) => {
   const legs = container.legs || [];
   const selectedLegs = legs.filter(l => isSameDay(l.legDate, selectedDateStr));
 
-  // ✅ 1. CHECK IF DROPPED/DELIVERED FIRST
+  // ✅ 2. ABSOLUTE PRIORITY FOR ACTIVE DELIVERIES
+  // If it has an appointment for this date, or an uncompleted delivery leg, it is a DELIVERY.
+  const hasActiveDeliveryLeg = selectedLegs.some(l => 
+    (l.legType === 'delivery' || l.legType === 'drop' || l.legType === 'stopoff' || l.legType === 'live') && 
+    l.status !== 'Completed' && l.status !== 'Delivered'
+  );
+  
+  const isApptOnSelectedDate = container.appointmentDate && isSameDay(container.appointmentDate, selectedDateStr);
+  
+  if (hasActiveDeliveryLeg || isApptOnSelectedDate) {
+    // Ensure we don't show it if it was ACTUALLY completed on this date
+    const hasCompletedDropOnDate = selectedLegs.some(l => 
+       (l.legType === 'delivery' || l.legType === 'drop' || l.legType === 'stopoff' || l.legType === 'live') && 
+       (l.status === 'Completed' || l.status === 'Delivered')
+    );
+    
+    if (!hasCompletedDropOnDate) {
+       return WORK_TYPES.DELIVERY;
+    }
+  }
+
+  // 3. CHECK IF DROPPED (For follow-ups on past dates)
   const hasCompletedDropLeg = legs.some(
     leg => (leg.legType === 'delivery' || leg.legType === 'drop' || leg.legType === 'stopoff' || leg.legType === 'live') && 
             (leg.status === 'Completed' || leg.status === 'Delivered')
@@ -285,14 +307,8 @@ const getWorkType = (container, selectedDateStr) => {
     return WORK_TYPES.PENDING_FOLLOWUP;
   }
 
-  // ✅ 2. DATE LOGIC (Overrides generated legs)
-  const isApptOnSelectedDate = container.appointmentDate && isSameDay(container.appointmentDate, selectedDateStr);
+  // 4. PREPULL / LFD
   const isLfdOnSelectedDate = container.lfdDate && isSameDay(container.lfdDate, selectedDateStr);
-
-  if (isApptOnSelectedDate) {
-    return WORK_TYPES.DELIVERY;
-  }
-
   if (isLfdOnSelectedDate && !container.isInYard) {
     if (container.appointmentDate) {
       const lfd = new Date(container.lfdDate);
@@ -305,22 +321,7 @@ const getWorkType = (container, selectedDateStr) => {
     }
   }
 
-  // ✅ 3. Check for active deliveries 
-  if (selectedLegs.length > 0) {
-    const activeDelivery = selectedLegs.find(l => 
-      l.legType !== 'termination' && 
-      l.legType !== 'prepull' && 
-      l.status !== 'Completed' && 
-      l.status !== 'Delivered'
-    );
-    if (activeDelivery) return WORK_TYPES.DELIVERY;
-  }
-
-  // ✅ 4. Check the warning separately
-  if (checkMissedPrepull(container, selectedDateStr)) {
-    return WORK_TYPES.PREPULL_WARNING;
-  }
-
+  // 5. Check other legs
   if (selectedLegs.length > 0) {
     const activePrepull = selectedLegs.find(l => l.legType === 'prepull' && l.status !== 'Completed' && l.status !== 'Delivered');
     if (activePrepull && !container.isInYard) return WORK_TYPES.PREPULL;
@@ -335,7 +336,14 @@ const getWorkType = (container, selectedDateStr) => {
     return WORK_TYPES.DELIVERY; 
   }
 
-  // ✅ 5. Fallbacks
+    // 6. Fallbacks
+  if (checkMissedPrepull(container, selectedDateStr)) {
+    // ✅ FIX: If appointment is tomorrow, prioritize DELIVERY so it moves to the active tab
+    if (container.appointmentDate && isSameDay(container.appointmentDate, selectedDateStr)) {
+      return WORK_TYPES.DELIVERY;
+    }
+    return WORK_TYPES.PREPULL_WARNING;
+  }
   if (container.isReadyForPickup) return WORK_TYPES.TERMINATION;
   if (container.isPrePull && !container.isInYard) return WORK_TYPES.PREPULL;
   if (container.appointmentDate) return WORK_TYPES.DELIVERY;
@@ -461,8 +469,8 @@ const TomorrowDispatchBoard = ({
   const filteredAndSortedContainers = useMemo(() => {
     let filtered = [...containers];
 
-    filtered = filtered.filter(c => {
-            const isFinished =
+        filtered = filtered.filter(c => {
+      const isFinished =
         c.isTerminated ||
         c.status === 'Completed' ||
         c.status === 'Paid' ||
@@ -471,7 +479,7 @@ const TomorrowDispatchBoard = ({
 
       if (isFinished) return false;
 
-      // ✅ NEW: Hide from Tomorrow's Board if it's in the yard but the appointment is LATER than tomorrow
+      // Hide from Tomorrow's Board if it's in the yard but the appointment is LATER than tomorrow
       if (c.isInYard && c.appointmentDate && !isSameDay(c.appointmentDate, tomorrowDate)) {
         const hasActiveActionToday = (c.legs || []).some(l => 
           isSameDay(l.legDate, tomorrowDate) && 
@@ -480,30 +488,45 @@ const TomorrowDispatchBoard = ({
           l.status !== 'Delivered'
         );
         if (!hasActiveActionToday && !c.isReadyForPickup) {
-          return false; // Hide it
+          return false; 
         }
       }
 
       const isBackdated = c.workType === WORK_TYPES.BACKDATE_DROPPED;
       const isPending = c.workType === WORK_TYPES.PENDING_FOLLOWUP;
+      
+      // ✅ Guarantee check: Does this container have a hard delivery tomorrow?
+      const isScheduledForTomorrow = c.appointmentDate && isSameDay(c.appointmentDate, tomorrowDate);
+      const hasActiveDeliveryLegTomorrow = (c.legs || []).some(l => 
+        (l.legType === 'delivery' || l.legType === 'drop' || l.legType === 'stopoff' || l.legType === 'live') && 
+        isSameDay(l.legDate, tomorrowDate) && 
+        l.status !== 'Completed' && l.status !== 'Delivered'
+      );
+      const isTrueDelivery = isScheduledForTomorrow || hasActiveDeliveryLegTomorrow;
 
-      // Tab Separation
+            // Tab Separation
       if (boardTab === 'prepull_warning') {
         if (!c.hasMissedPrepull) return false;
       } else if (boardTab === 'unassigned') {
-        const needsAction = isBackdated || isPending || c.workType === WORK_TYPES.TERMINATION || c.isInYard;
-        if (!needsAction) return false;
-        if (c.driverName && c.driverName.trim() !== '' && c.driverName.toLowerCase() !== 'unassigned') return false;
+        // ✅ FIX: Exclude Follow Up items. Only show active tasks missing a driver.
+        if (isBackdated || isPending) return false;
+        
+        const hasNoDriver = !c.driverName || c.driverName.trim() === '' || c.driverName.toLowerCase().includes('unassigned') || c.driverName.toLowerCase().includes('tbd');
+        if (!hasNoDriver) return false;
       } else if (boardTab === 'drivers') {
         if (!c.driverName || c.driverName.trim() === '' || c.driverName.toLowerCase().includes('unassigned') || c.driverName.toLowerCase().includes('tbd')) return false;
       } else if (boardTab === 'followup') {
         if (!isBackdated && !isPending) return false;
       } else {
-        if (isBackdated || isPending || c.hasMissedPrepull) return false; // Active Deliveries tab
+        // ✅ ACTIVE DELIVERIES TAB - PROTECTED
+        // Keep deliveries and prepulls, hide follow-ups
+        if (!isTrueDelivery && (isBackdated || isPending)) {
+          return false; 
+        }
       }
 
       // Event Check for Tomorrow
-      const needsTermination = c.isDroppedAtCustomer || c.isReadyForPickup || c.workType === WORK_TYPES.PENDING_FOLLOWUP || c.workType === WORK_TYPES.BACKDATE_DROPPED;
+      const needsTermination = (c.isDroppedAtCustomer || c.isReadyForPickup || isPending || isBackdated) && !isTrueDelivery;
       if (needsTermination) {
         if (workTypeFilter === WORK_TYPES.PENDING_FOLLOWUP) return c.workType === WORK_TYPES.PENDING_FOLLOWUP;
         if (workTypeFilter === WORK_TYPES.BACKDATE_DROPPED) return c.workType === WORK_TYPES.BACKDATE_DROPPED;
@@ -512,6 +535,7 @@ const TomorrowDispatchBoard = ({
         return false;
       }
 
+      // If it has an event tomorrow, or it's a true delivery, keep it.
       const hasAppointmentTomorrow = isSameDay(c.appointmentDate, tomorrowDate);
       const hasPrepullTomorrow = isSameDay(c.prepullDate, tomorrowDate) && c.isPrePull === true;
       const hasDeliveryTomorrow = isSameDay(c.deliveryDate, tomorrowDate);
@@ -520,11 +544,17 @@ const TomorrowDispatchBoard = ({
       const hasLfdTomorrow = isSameDay(c.lfdDate, tomorrowDate) && !c.isInYard;
       const hasLegTomorrow = (c.legs || []).some(leg => isSameDay(leg.legDate, tomorrowDate));
 
-      const hasEventTomorrow = c.hasMissedPrepull || hasAppointmentTomorrow || hasPrepullTomorrow || hasDeliveryTomorrow || hasReturnTomorrow || hasReadyForPickupTomorrow || hasLfdTomorrow || hasLegTomorrow;
+      const hasEventTomorrow = isTrueDelivery || hasAppointmentTomorrow || hasPrepullTomorrow || hasDeliveryTomorrow || hasReturnTomorrow || hasReadyForPickupTomorrow || hasLfdTomorrow || hasLegTomorrow;
 
       if (!hasEventTomorrow) return false;
 
-      if (workTypeFilter !== 'all' && c.workType !== workTypeFilter) return false;
+      if (workTypeFilter !== 'all') {
+        if (workTypeFilter === WORK_TYPES.PREPULL_WARNING) {
+          if (!c.hasMissedPrepull) return false;
+        } else if (c.workType !== workTypeFilter) {
+          return false;
+        }
+      }
 
       return true;
     });
@@ -606,6 +636,7 @@ const TomorrowDispatchBoard = ({
     const isBackdated = container.workType === WORK_TYPES.BACKDATE_DROPPED;
     const isPending = container.workType === WORK_TYPES.PENDING_FOLLOWUP;
     const isPrepullWarning = container.hasMissedPrepull;
+    const isPrepull = container.workType === WORK_TYPES.PREPULL; // ✅ ADD THIS LINE
     const stagedLocation = getStagedLocation(container); // ✅ Call our new helper
     const rvAlert = getRvAlert(container);
 
@@ -629,7 +660,11 @@ const TomorrowDispatchBoard = ({
     return (
       <div 
         key={container.id} 
-        className={`bg-white border ${isPrepullWarning ? 'border-red-300 shadow-red-100' : 'border-slate-200'} rounded-lg p-3 shadow-sm hover:shadow-md hover:border-orange-400 transition-all cursor-pointer group flex flex-col`}
+        className={`bg-white border ${
+  isPrepullWarning ? 'border-red-500 shadow-red-100 shadow-md animate-pulse' : 
+  isPrepull ? 'border-purple-500 shadow-purple-100 shadow-md ring-1 ring-purple-400' : 
+  'border-slate-200'
+} rounded-lg p-3 shadow-sm hover:shadow-md hover:border-orange-400 transition-all cursor-pointer group flex flex-col`}
         onClick={() => onEdit?.(container)}
       >
         <div className="flex justify-between items-start mb-1">
@@ -657,8 +692,10 @@ const TomorrowDispatchBoard = ({
             <span className="text-[8px] font-black text-indigo-700 bg-indigo-50 px-1 py-0.5 rounded border border-indigo-200 truncate max-w-[140px]" title={stagedLocation}>
               {stagedLocation}
             </span>
-          ) : container.workType === WORK_TYPES.PREPULL ? (
-            <span className="text-[8px] font-black text-purple-600 bg-purple-50 px-1 py-0.5 rounded border border-purple-200">Pre-Pull</span>
+                    ) : isPrepull ? (
+            <span className="text-[8px] font-black text-white bg-purple-600 px-1.5 py-0.5 rounded shadow-sm animate-pulse">
+              ⚠️ PRE-PULL TOMORROW
+            </span>
           ) : null}
         </div>
 
@@ -769,6 +806,14 @@ const TomorrowDispatchBoard = ({
             <button onClick={() => setViewMode('cards')} className={`px-3 py-1.5 text-[10px] font-bold transition-all ${viewMode === 'cards' ? 'bg-orange-600 text-white' : 'bg-white text-slate-600 hover:bg-slate-50'}`}>📋 Cards</button>
             <button onClick={() => setViewMode('table')} className={`px-3 py-1.5 text-[10px] font-bold transition-all ${viewMode === 'table' ? 'bg-orange-600 text-white' : 'bg-white text-slate-600 hover:bg-slate-50'}`}>📊 Table</button>
           </div>
+          {/* ✅ ADD THIS POP OUT BUTTON */}
+          <button 
+            onClick={() => window.open(`${window.location.origin}${window.location.pathname}?popout=tomorrow`, '_blank')} 
+            className="flex items-center gap-1 px-3 py-1.5 bg-orange-50 border border-orange-200 hover:bg-orange-100 rounded-lg font-bold text-xs transition-colors text-orange-700"
+            title="Pop out into a new window"
+          >
+            <ExternalLink className="w-3.5 h-3.5" /> Pop Out
+          </button>
           <button onClick={handleRefresh} disabled={refreshing} className="flex items-center gap-1 px-3 py-1.5 bg-white border border-orange-200 hover:bg-orange-100 rounded-lg font-bold text-xs transition-colors disabled:opacity-50">
             <RefreshCw className={`w-3.5 h-3.5 text-orange-600 ${refreshing ? 'animate-spin' : ''}`} />
           </button>
@@ -869,9 +914,11 @@ const TomorrowDispatchBoard = ({
 
                     return (
                       <tr key={container.id} className={`${style.bg} hover:shadow-md transition-all cursor-pointer group`}>
-                        <td className="px-4 py-3">
+                                                <td className="px-4 py-3">
                           {isPrepullWarning ? (
                             <span className={`px-3 py-1.5 rounded-full text-[10px] font-black border bg-red-600 text-white border-red-700 animate-pulse`}>Pre-Pull Missed</span>
+                          ) : workType === WORK_TYPES.PREPULL ? (
+                            <span className={`px-3 py-1.5 rounded-full text-[10px] font-black border bg-purple-600 text-white border-purple-700 shadow-sm ml-1 animate-pulse`}>⚠️ PRE-PULL TOMORROW</span>
                           ) : container.isReadyForPickup ? (
                             <span className={`px-3 py-1.5 rounded-full text-[10px] font-black border bg-red-100 text-red-800 border-red-300 animate-pulse ml-1`}>
                               Ready for Pickup

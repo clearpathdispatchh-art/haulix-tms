@@ -390,128 +390,138 @@ useEffect(() => {
   };
 }, [db]);
 
-// Auth state listener - handles auto-login (FIXED VERSION)
-useEffect(() => {
-  const unsubscribe = onAuthStateChanged(auth, async (user) => {
-    if (user) {
-      console.log('✅ Driver authenticated:', user.email);
-      try {
-        // First try to get user doc directly
-        const userDocRef = doc(db, 'users', user.uid);
-        let userDocSnap;
+  // Auth state listener - handles auto-login (FIXED VERSION FOR AUTHUID & CASE-SENSITIVITY)
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      if (user) {
+        console.log('✅ Driver authenticated:', user.email);
         
+        // Ensure case-insensitive email matching
+        const authEmail = (user.email || '').trim().toLowerCase();
+        const authUid = user.uid;
+
         try {
-          userDocSnap = await getDoc(userDocRef);
-        } catch (e) {
-          console.warn('⚠️ Cannot read user document (permissions):', e.message);
-          // If we can't read the user doc, try fallback search
-          userDocSnap = { exists: () => false };
-        }
-        
-        if (userDocSnap.exists()) {
-          const userData = userDocSnap.data();
-          const companyId = userData.companyId;
+          // First try to get user doc directly
+          const userDocRef = doc(db, 'users', authUid);
+          let userDocSnap;
           
-          if (companyId) {
-            try {
-              const driversSnap = await getDocs(
-                collection(db, 'companies', companyId, 'drivers')
-              );
-              
-              for (const driverDoc of driversSnap.docs) {
-                const driverData = driverDoc.data();
-                if (driverData.email === user.email || driverData.uid === user.uid) {
-                  if (isMountedRef.current) {
-                    setDriverProfile({
-                      driverId: driverDoc.id,
-                      companyId: companyId,
-                      name: driverData.name,
-                      truckNo: driverData.truckNo,
-                      email: user.email
-                    });
-                    try {
-                      const companyDoc = await getDoc(doc(db, 'companies', companyId));
-                      if (companyDoc.exists()) setCompanyInfo(companyDoc.data());
-                    } catch (e) {
-                      console.warn('Could not read company info');
+          try {
+            userDocSnap = await getDoc(userDocRef);
+          } catch (e) {
+            console.warn('⚠️ Cannot read user document (permissions):', e.message);
+            userDocSnap = { exists: () => false };
+          }
+          
+          if (userDocSnap.exists()) {
+            const userData = userDocSnap.data();
+            const companyId = userData.companyId;
+            
+            if (companyId) {
+              try {
+                const driversSnap = await getDocs(
+                  collection(db, 'companies', companyId, 'drivers')
+                );
+                
+                for (const driverDoc of driversSnap.docs) {
+                  const driverData = driverDoc.data();
+                  const driverEmail = (driverData.email || '').trim().toLowerCase();
+                  
+                  // ✅ FIXED: Check lowercase email OR uid OR authUid
+                  if (driverEmail === authEmail || driverData.uid === authUid || driverData.authUid === authUid) {
+                    if (isMountedRef.current) {
+                      setDriverProfile({
+                        driverId: driverDoc.id,
+                        companyId: companyId,
+                        name: driverData.name,
+                        truckNo: driverData.truckNo,
+                        email: authEmail
+                      });
+                      try {
+                        const companyDoc = await getDoc(doc(db, 'companies', companyId));
+                        if (companyDoc.exists()) setCompanyInfo(companyDoc.data());
+                      } catch (e) {
+                        console.warn('Could not read company info');
+                      }
+                      startGPSTracking();
+                      setLoading(false);
                     }
-                    startGPSTracking();
-                    setLoading(false);
+                    return;
                   }
-                  return;
                 }
+              } catch (e) {
+                console.warn('⚠️ Cannot access company drivers:', e.message);
               }
-            } catch (e) {
-              console.warn('⚠️ Cannot access company drivers:', e.message);
             }
           }
-        }
-        
-        // Fallback: Search all companies (only if we have permission)
-        try {
-          const companiesSnap = await getDocs(collection(db, 'companies'));
-          let foundDriver = null;
-          let foundCompanyId = null;
           
-          for (const companyDoc of companiesSnap.docs) {
-            try {
-              const driversSnap = await getDocs(
-                collection(db, 'companies', companyDoc.id, 'drivers')
-              );
-              for (const driverDoc of driversSnap.docs) {
-                const driverData = driverDoc.data();
-                if (driverData.email === user.email || driverData.uid === user.uid) {
-                  foundDriver = { id: driverDoc.id, ...driverData };
-                  foundCompanyId = companyDoc.id;
-                  break;
+          // Fallback: Search all companies
+          try {
+            const companiesSnap = await getDocs(collection(db, 'companies'));
+            let foundDriver = null;
+            let foundCompanyId = null;
+            
+            for (const companyDoc of companiesSnap.docs) {
+              try {
+                const driversSnap = await getDocs(
+                  collection(db, 'companies', companyDoc.id, 'drivers')
+                );
+                for (const driverDoc of driversSnap.docs) {
+                  const driverData = driverDoc.data();
+                  const driverEmail = (driverData.email || '').trim().toLowerCase();
+                  
+                  // ✅ FIXED: Check lowercase email OR uid OR authUid
+                  if (driverEmail === authEmail || driverData.uid === authUid || driverData.authUid === authUid) {
+                    foundDriver = { id: driverDoc.id, ...driverData };
+                    foundCompanyId = companyDoc.id;
+                    break;
+                  }
                 }
+              } catch (e) {
+                continue;
               }
-            } catch (e) {
-              continue;
+              if (foundDriver) break;
             }
-            if (foundDriver) break;
+            
+            if (foundDriver && isMountedRef.current) {
+              setDriverProfile({
+                driverId: foundDriver.id,
+                companyId: foundCompanyId,
+                name: foundDriver.name,
+                truckNo: foundDriver.truckNo,
+                email: authEmail
+              });
+              try {
+                const companyDoc = await getDoc(doc(db, 'companies', foundCompanyId));
+                if (companyDoc.exists()) setCompanyInfo(companyDoc.data());
+              } catch (e) {}
+              startGPSTracking();
+              setLoading(false);
+              return;
+            }
+          } catch (e) {
+            console.warn('⚠️ Fallback search failed (permissions):', e.message);
           }
           
-          if (foundDriver && isMountedRef.current) {
-            setDriverProfile({
-              driverId: foundDriver.id,
-              companyId: foundCompanyId,
-              name: foundDriver.name,
-              truckNo: foundDriver.truckNo,
-              email: user.email
-            });
-            try {
-              const companyDoc = await getDoc(doc(db, 'companies', foundCompanyId));
-              if (companyDoc.exists()) setCompanyInfo(companyDoc.data());
-            } catch (e) {}
-            startGPSTracking();
-            setLoading(false);
-            return;
-          }
-        } catch (e) {
-          console.warn('⚠️ Fallback search failed:', e.message);
+          // If we get here, no driver profile was found
+          console.warn('No driver profile found for:', authEmail);
+          setAuthError('No driver profile found. Contact your dispatcher.');
+          await firebaseSignOut(auth);
+          setLoading(false);
+          
+        } catch (error) {
+          console.error('Error loading driver profile:', error);
+          setAuthError('Error loading profile: ' + error.message);
+          setLoading(false);
         }
-        
-        // If we get here, no driver profile was found
-        console.warn('No driver profile found for:', user.email);
-        setAuthError('No driver profile found. Contact your dispatcher. Your account may not be fully set up yet.');
-        await firebaseSignOut(auth);
-        setLoading(false);
-        
-      } catch (error) {
-        console.error('Error loading driver profile:', error);
-        setAuthError('Error loading profile: ' + error.message);
+      } else {
+        setDriverProfile(null);
+        setCompanyInfo(null);
         setLoading(false);
       }
-    } else {
-      setDriverProfile(null);
-      setCompanyInfo(null);
-      setLoading(false);
-    }
-  });
-  
-  return () => unsubscribe();
-}, []);
+    });
+    
+    return () => unsubscribe();
+  }, []);
 
   // GPS Tracking
   const startGPSTracking = useCallback(() => {
@@ -1519,8 +1529,8 @@ ${leg?.notes ? `\nNotes: ${leg.notes}` : ''}
     </div>
     <div className="flex flex-wrap gap-2">
       
-      {/* DELIVERY LEG STATUSES */}
-      {leg.legType === 'delivery' && (
+      {/* DELIVERY / PICKUP / LIVE LEG STATUSES (Fallback for all non-drop/termination legs) */}
+{leg.legType !== 'drop' && leg.legType !== 'termination' && (
         <>
           <button onClick={(e) => { e.stopPropagation(); setSelectedLeg(leg); handleUpdateDriverStatus('Started', leg.id); }} disabled={updating || isButtonClicked(leg.id, 'Started')} className={`flex-1 py-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-2 shadow-md ${isButtonClicked(leg.id, 'Started') ? 'bg-blue-300 cursor-not-allowed' : 'bg-blue-600 hover:bg-blue-700'} text-white disabled:opacity-50`}>
             {isButtonClicked(leg.id, 'Started') ? <CheckCircle size={16} /> : <Play size={16} />}

@@ -9,7 +9,8 @@ import {
   GripVertical, MoreHorizontal, TrendingUp, TrendingDown, Activity,
   Layers, ArrowRight, ArrowLeft, Timer, Navigation, Phone, Mail,
   CheckSquare, Square, Save, AlertTriangle, CalendarDays, Clock as ClockIcon,
-  MessageSquare, Bell, History, AlertOctagon, Zap, CheckCircle2
+  MessageSquare, Bell, History, AlertOctagon, Zap, CheckCircle2,
+  ExternalLink // ✅ ADD THIS
 } from 'lucide-react';
 
 import {
@@ -306,8 +307,12 @@ if (container.isDelivered || container.isDroppedAtCustomer || hasCompletedDropLe
     if (activeDelivery) return WORK_TYPES.DELIVERY;
   }
 
-  // ✅ 3. Check the warning separately
+    // ✅ 3. Check the warning separately
   if (checkMissedPrepull(container, selectedDateStr)) {
+    // ✅ FIX: If appointment is today, prioritize DELIVERY so it moves to the active tab, but keep the warning flag
+    if (isSameDay(container.appointmentDate, selectedDateStr)) {
+      return WORK_TYPES.DELIVERY;
+    }
     return WORK_TYPES.PREPULL_WARNING;
   }
 
@@ -622,13 +627,15 @@ const DailyDispatchBoard = ({
       const isBackdated = c.workType === WORK_TYPES.BACKDATE_DROPPED;
       const isPending = c.workType === WORK_TYPES.PENDING_FOLLOWUP;
 
-      // Tab Separation Logic
+            // Tab Separation Logic
       if (boardTab === 'prepull_warning') {
         if (!c.hasMissedPrepull) return false; 
       } else if (boardTab === 'unassigned') {
-        const needsAction = isBackdated || isPending || c.workType === WORK_TYPES.TERMINATION || c.isInYard;
-        if (!needsAction) return false;
-        if (c.driverName && c.driverName.trim() !== '' && c.driverName.toLowerCase() !== 'unassigned') return false;
+        // ✅ FIX: Exclude Follow Up items. The purpose is only to catch active tasks left without a driver.
+        if (isBackdated || isPending) return false; 
+        
+        const hasNoDriver = !c.driverName || c.driverName.trim() === '' || c.driverName.toLowerCase().includes('unassigned') || c.driverName.toLowerCase().includes('tbd');
+        if (!hasNoDriver) return false;
       } else if (boardTab === 'drivers') {
         if (!c.driverName || c.driverName.trim() === '' || c.driverName.toLowerCase().includes('unassigned') || c.driverName.toLowerCase().includes('tbd')) {
           return false;
@@ -637,7 +644,8 @@ const DailyDispatchBoard = ({
         if (!isBackdated && !isPending) return false;
       } else {
         // boardTab === 'deliveries'
-        if (isBackdated || isPending || c.hasMissedPrepull) return false;
+        // ✅ FIX: Removed 'c.hasMissedPrepull' so missed pre-pulls show up here if they need action today!
+        if (isBackdated || isPending) return false;
       }
 
       const needsTermination = c.isDroppedAtCustomer || c.isReadyForPickup || c.workType === WORK_TYPES.PENDING_FOLLOWUP || c.workType === WORK_TYPES.BACKDATE_DROPPED;
@@ -872,6 +880,7 @@ const DailyDispatchBoard = ({
     const isBackdated = container.workType === WORK_TYPES.BACKDATE_DROPPED;
     const isPending = container.workType === WORK_TYPES.PENDING_FOLLOWUP;
     const isPrepullWarning = container.hasMissedPrepull;
+    const isPrepull = container.workType === WORK_TYPES.PREPULL; // ✅ ADD THIS LINE
     const stagedLocation = getStagedLocation(container); // ✅ Call our new helper
     const rvAlert = getRvAlert(container);
 
@@ -907,7 +916,11 @@ const isDropped = container.isDroppedAtCustomer || container.isDelivered || isPe
     return (
       <div 
         key={container.id} 
-        className={`bg-white border ${isPrepullWarning ? 'border-red-300 shadow-red-100' : 'border-slate-200'} rounded-lg p-2 shadow-sm hover:shadow-md hover:border-blue-400 transition-all cursor-pointer group flex flex-col`}
+        className={`bg-white border ${
+  isPrepullWarning ? 'border-red-500 shadow-red-100 shadow-md animate-pulse' : 
+  isPrepull ? 'border-purple-500 shadow-purple-100 shadow-md ring-1 ring-purple-400' : 
+  'border-slate-200'
+} rounded-lg p-2 shadow-sm hover:shadow-md hover:border-blue-400 transition-all cursor-pointer group flex flex-col`}
         onClick={() => onEdit?.(container)}
       >
         {/* Header Tags */}
@@ -940,9 +953,9 @@ const isDropped = container.isDroppedAtCustomer || container.isDelivered || isPe
             <span className="text-[8px] font-black text-indigo-700 bg-indigo-50 px-1 py-0.5 rounded border border-indigo-200 truncate max-w-[140px]" title={stagedLocation}>
               {stagedLocation}
             </span>
-          ) : container.workType === WORK_TYPES.PREPULL ? (
-            <span className="text-[8px] font-black text-purple-600 bg-purple-50 px-1 py-0.5 rounded border border-purple-200">
-              Pre-Pull
+                    ) : isPrepull ? (
+            <span className="text-[8px] font-black text-white bg-purple-600 px-1.5 py-0.5 rounded shadow-sm animate-pulse">
+              ⚠️ PRE-PULL TODAY
             </span>
           ) : null}
         </div>
@@ -1077,6 +1090,14 @@ const isDropped = container.isDroppedAtCustomer || container.isDelivered || isPe
             <button onClick={() => setViewMode('cards')} className={`px-3 py-1.5 text-[10px] font-bold transition-all ${viewMode === 'cards' ? 'bg-blue-600 text-white' : 'bg-white text-slate-600 hover:bg-slate-50'}`}>📋 Cards</button>
             <button onClick={() => setViewMode('table')} className={`px-3 py-1.5 text-[10px] font-bold transition-all ${viewMode === 'table' ? 'bg-blue-600 text-white' : 'bg-white text-slate-600 hover:bg-slate-50'}`}>📊 Table</button>
           </div>
+          {/* ✅ ADD THIS POP OUT BUTTON */}
+          <button 
+            onClick={() => window.open(`${window.location.origin}${window.location.pathname}?popout=today`, '_blank')} 
+            className="flex items-center gap-1 px-3 py-1.5 bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-lg font-bold text-xs transition-colors text-blue-700"
+            title="Pop out into a new window"
+          >
+            <ExternalLink className="w-3.5 h-3.5" /> Pop Out
+          </button>
           <button onClick={handleRefresh} disabled={refreshing} className="flex items-center gap-1 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 rounded-lg font-bold text-xs transition-colors disabled:opacity-50">
             <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
           </button>
@@ -1223,6 +1244,7 @@ const isDropped = container.isDroppedAtCustomer || container.isDelivered || isPe
                     const isBackdated = workType === WORK_TYPES.BACKDATE_DROPPED;
                     const isPending = workType === WORK_TYPES.PENDING_FOLLOWUP;
                     const isPrepullWarning = container.hasMissedPrepull;
+                    const isPrepull = container.workType === WORK_TYPES.PREPULL; // ✅ ADD THIS LINE
                     const termStatus = workType === WORK_TYPES.TERMINATION ? getTerminationStatus(container) : null;
                     
                     const completedLegs = (container.legs || []).filter(l => l.status === 'Completed' || l.status === 'Delivered');
@@ -1272,9 +1294,17 @@ const isDropped = container.isDroppedAtCustomer || container.isDelivered || isPe
                             if (!rvAlert) return null;
                             return <span className={`px-1.5 py-0.5 rounded text-[9px] text-white ${rvAlert.type === 'expired' || rvAlert.type === 'critical' || rvAlert.type === 'active' ? 'bg-red-600 animate-pulse' : 'bg-amber-500'}`} title={rvAlert.message}>RV Alert</span>;
                           })()}
-                          {isPrepullWarning ? (
+                                                                              {isPrepullWarning ? (
                             <span className={`px-3 py-1.5 rounded-full text-[10px] font-black border bg-red-600 text-white border-red-700 animate-pulse ml-1`}>
                               Pre-Pull Missed
+                            </span>
+                          ) : workType === WORK_TYPES.PREPULL ? (
+                            <span className={`px-3 py-1.5 rounded-full text-[10px] font-black border bg-purple-600 text-white border-purple-700 shadow-sm ml-1 animate-pulse`}>
+                              ⚠️ Pre-Pull TODAY
+                            </span>
+                          ) : container.isReadyForPickup ? (
+                            <span className={`px-3 py-1.5 rounded-full text-[10px] font-black border bg-purple-600 text-white border-purple-700 shadow-sm ml-1 animate-pulse`}>
+                              ⚠️ Pre-Pull TODAY
                             </span>
                           ) : container.isReadyForPickup ? (
                             <span className={`px-3 py-1.5 rounded-full text-[10px] font-black border bg-red-100 text-red-800 border-red-300 animate-pulse ml-1`}>
