@@ -429,7 +429,7 @@ const copyDispatch = async (load, leg, setFeedback) => {
     const finalDrop = dropLocation || 'N/A';
 
     // 6. Get Notes
-    const dispatchNotes = leg?.notes || load?.notes || '';
+    const dispatchNotes = leg?.notes || load?.driverNotes || '';
     const notesText = dispatchNotes ? `\nNotes: ${dispatchNotes}\n` : '';
 
     let text = '';
@@ -608,7 +608,7 @@ const createEmptyLoadForm = () => ({
   poNumber: "",
   pickupNo: "",
   customerRefNo: "",
-  size: "40GE",
+  size: "",
   weight: "",
   weightUnit: "lbs",
   sealNumber: "", // ✅ ADD THIS
@@ -634,6 +634,7 @@ const createEmptyLoadForm = () => ({
   expenseItems: [],
   legs: [],
   notes: "",
+  driverNotes: "",
   lastTrackingStatus: "Pending",
   auditLog: [],
   emptyPickupBookingNo: "",
@@ -664,6 +665,7 @@ const createEmptyLoadForm = () => ({
   railBill: false,
   railBillNumber: "",
   chassisNumber: "",
+  chassisSource: 'Company', // 'Company' | 'Terminal'
   isStopOff: false,
   isGrounded: false,
   isInYard: false,
@@ -923,7 +925,7 @@ export const downloadPOD = (load, leg, setFeedback, companyName, companyDetails 
           </div>
         </div>
         <div class="section-title">DRIVER INSTRUCTIONS & NOTES</div>
-        <div class="card mb-8"><div class="text-sm" style="font-style: italic; white-space: pre-wrap;">${sanitizeInput(load.notes || 'No special instructions. Please drive safely and report any delays immediately.')}</div></div>
+        <div class="card mb-8"><div class="text-sm" style="font-style: italic; white-space: pre-wrap;">${sanitizeInput(leg?.notes || load?.driverNotes || 'No special instructions. Please drive safely and report any delays immediately.')}</div></div>
         <div class="dashed-divider"></div>
         <div class="flex gap-4">
           <div style="width: 30%;"><div class="text-xs text-dark mb-1">DRIVER</div><div class="card text-center flex items-center justify-center" style="min-height: 70px; flex-direction: column;"><div class="font-black text-sm">${sanitizeInput(leg?.driverName || '_________________')}</div><div class="text-xs mt-1 text-gray">Signature on File</div></div></div>
@@ -1911,7 +1913,7 @@ const importExcelData = async (file, companyId, setFeedback, onProgress) => {
               poNumber: row[columnMapping.poNumber] || '',
               pickupNo: row[columnMapping.pickupNo] || '',
               customerRefNo: row[columnMapping.customerRefNo] || '',
-              size: row[columnMapping.size] || '40GE (General)',
+              size: row[columnMapping.size] || '',
               weight: row[columnMapping.weight] || '',
               customerName: row[columnMapping.customerName] || '',
               customerEmail: row[columnMapping.customerEmail] || '',
@@ -2065,6 +2067,18 @@ const LoadForm = ({
 
   // ===== STATE VARIABLES =====
   const [formData, setFormData] = useState(createEmptyLoadForm());
+  const [companyChassisList, setCompanyChassisList] = useState([]);
+
+useEffect(() => {
+  if (!companyId) return;
+  const q = query(collection(db, 'companies', companyId, 'chassis'));
+  const unsub = onSnapshot(q, (snap) => {
+    setCompanyChassisList(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+  }, (err) => {
+    console.error('companyChassisList listener error:', err);
+  });
+  return () => unsub();
+}, [companyId]);
   const [generatingNotes, setGeneratingNotes] = useState(false);
   const [uploadingFile, setUploadingFile] = useState(false);
   const [recurringTemplate, setRecurringTemplate] = useState(null);
@@ -2765,7 +2779,7 @@ const LoadForm = ({
           autoNotes += `- Drop & Go: No waiting required\n- Ensure container is positioned correctly before departure\n`;
         }
       }
-      setFormData(prev => ({ ...prev, notes: autoNotes }));
+      setFormData(prev => ({ ...prev, driverNotes: generatedText }));
       setGeneratingNotes(false);
     }, 600);
   };
@@ -3104,11 +3118,27 @@ const LoadForm = ({
                     <input name="shippingLine" value={formData.shippingLine} onChange={handleChange} className="w-full px-3 py-2 bg-white border-2 border-slate-300 rounded-xl font-bold text-sm text-slate-900 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 transition-all" list="lines" />
                   </div>
                   <div>
-                    <label className="text-[10px] font-black text-slate-700 uppercase block mb-1">Size</label>
-                    <select name="size" value={formData.size} onChange={handleChange} className="w-full px-3 py-2 bg-white border-2 border-slate-300 rounded-xl font-bold text-sm text-slate-900 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 transition-all">
-                      <option>20GE</option><option>40GE</option><option>40HC</option><option>45EQ</option><option>53GE</option><option>53RE</option><option>20FL</option><option>20OT</option><option>20RE</option><option>40RE</option>
-                    </select>
-                  </div>
+  <label className="text-[10px] font-black text-slate-700 uppercase block mb-1">Size</label>
+  <select
+    name="size"
+    value={formData.size || ""}
+    onChange={handleChange}
+    required
+    className="w-full px-3 py-2 bg-white border-2 border-slate-300 rounded-xl font-bold text-sm text-slate-900 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 transition-all"
+  >
+    <option value="" disabled>Select Size</option>
+    <option value="20GE">20GE</option>
+    <option value="40GE">40GE</option>
+    <option value="40HC">40HC</option>
+    <option value="45EQ">45EQ</option>
+    <option value="53GE">53GE</option>
+    <option value="53RE">53RE</option>
+    <option value="20FL">20FL</option>
+    <option value="20OT">20OT</option>
+    <option value="20RE">20RE</option>
+    <option value="40RE">40RE</option>
+  </select>
+</div>
                   <div>
   <label className="text-[10px] font-black text-slate-700 uppercase block mb-1">Weight</label>
   <div className="flex gap-1">
@@ -3128,9 +3158,73 @@ const LoadForm = ({
                     <input name="workOrderNo" value={formData.workOrderNo || ''} onChange={handleChange} className="w-full px-3 py-2 bg-white border-2 border-slate-300 rounded-xl font-bold text-sm text-slate-900 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 transition-all" placeholder="Auto" />
                   </div>
                   <div className="col-span-2">
-                    <label className="text-[10px] font-black text-slate-700 uppercase block mb-1">Chassis #</label>
-                    <input name="chassisNumber" value={formData.chassisNumber || ''} onChange={handleChange} className="w-full px-3 py-2 bg-white border-2 border-slate-300 rounded-xl font-bold text-sm text-slate-900 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 transition-all" />
-                  </div>
+  <label className="text-[10px] font-black text-slate-700 uppercase block mb-1">Chassis #</label>
+
+  {/* Source toggle */}
+  <div className="flex gap-2 mb-2">
+    <button
+      type="button"
+      onClick={() => setFormData(prev => ({ ...prev, chassisSource: 'Company', chassisNumber: prev.chassisSource === 'Company' ? prev.chassisNumber : '' }))}
+      className={`flex-1 px-3 py-2 rounded-xl text-xs font-bold border-2 transition-all ${
+        (formData.chassisSource || 'Company') === 'Company'
+          ? 'bg-purple-600 text-white border-purple-600'
+          : 'bg-white text-slate-600 border-slate-300 hover:border-purple-300'
+      }`}
+    >
+      🏢 Company Chassis
+    </button>
+
+    <button
+      type="button"
+      onClick={() => setFormData(prev => ({ ...prev, chassisSource: 'Terminal', chassisNumber: prev.chassisSource === 'Terminal' ? prev.chassisNumber : '' }))}
+      className={`flex-1 px-3 py-2 rounded-xl text-xs font-bold border-2 transition-all ${
+        formData.chassisSource === 'Terminal'
+          ? 'bg-amber-500 text-white border-amber-500'
+          : 'bg-white text-slate-600 border-slate-300 hover:border-amber-300'
+      }`}
+    >
+      🏗️ Terminal Chassis (one-off)
+    </button>
+  </div>
+
+  {(formData.chassisSource || 'Company') === 'Company' ? (
+    <>
+      <select
+        name="chassisNumber"
+        value={formData.chassisNumber || ''}
+        onChange={handleChange}
+        className="w-full px-3 py-2 bg-white border-2 border-slate-300 rounded-xl font-bold text-sm text-slate-900 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100 transition-all"
+      >
+        <option value="">Select Company Chassis...</option>
+        {(companyChassisList || [])
+  .filter(ch => ch.status !== 'Inactive')
+  .map(ch => (
+            <option key={ch.id} value={ch.name}>
+              {ch.name} — {ch.type || '40ft'}{ch.licensePlate ? ` (${ch.licensePlate})` : ''}
+            </option>
+          ))}
+      </select>
+      {(companyChassisList || []).length === 0 && (
+        <p className="text-[9px] text-slate-400 mt-1">
+          No company chassis yet — add them in Chassis module first, or switch to Terminal Chassis.
+        </p>
+      )}
+    </>
+  ) : (
+    <>
+      <input
+        name="chassisNumber"
+        value={formData.chassisNumber || ''}
+        onChange={handleChange}
+        className="w-full px-3 py-2 bg-amber-50 border-2 border-amber-300 rounded-xl font-bold text-sm text-slate-900 outline-none focus:border-amber-500"
+        placeholder="Type terminal chassis # (optional)"
+      />
+      <p className="text-[9px] text-amber-700 mt-1">
+        Terminal-owned chassis — used once, not tracked in your Chassis Module.
+      </p>
+    </>
+  )}
+</div>
                 </div>
               </div>
 
@@ -3276,17 +3370,60 @@ const LoadForm = ({
 
                 </div>
               </div>
-                            {/* ✅ MOVED: NOTES SECTION */}
-              <div className="bg-purple-50 p-4 rounded-xl border-2 border-purple-200 shadow-sm mt-4">
-                <div className="flex justify-between items-center mb-2">
-                  <h3 className="font-black text-xs uppercase tracking-widest flex items-center gap-1.5 text-slate-800"><MessageSquare className="w-4 h-4 text-purple-600" /> Notes & Instructions</h3>
-                  <button type="button" onClick={handleSmartNotes} disabled={generatingNotes} className="flex items-center gap-1.5 px-3 py-1.5 bg-purple-100 text-purple-800 rounded-lg text-[10px] font-black uppercase hover:bg-purple-200 transition-colors">
-                    {generatingNotes ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />} Generate
-                  </button>
-                </div>
-                <textarea name="notes" value={formData.notes} onChange={handleChange} className="w-full p-3 bg-white border-2 border-slate-300 rounded-xl text-sm font-medium min-h-[80px] outline-none focus:border-purple-500" placeholder="Driver instructions..." />
-              </div>
-            </div>
+                            {/* ✅ TWO-FIELD NOTES: INTERNAL vs DRIVER INSTRUCTIONS */}
+<div className="grid grid-cols-1 lg:grid-cols-2 gap-4 mt-4">
+
+  {/* ── INTERNAL NOTES (customer info — NOT sent to driver) ── */}
+  <div className="bg-purple-50 p-4 rounded-xl border-2 border-purple-200 shadow-sm">
+    <div className="flex justify-between items-center mb-2">
+      <h3 className="font-black text-xs uppercase tracking-widest flex items-center gap-1.5 text-slate-800">
+        <MessageSquare className="w-4 h-4 text-purple-600" /> Internal Notes
+      </h3>
+      <span className="text-[9px] font-bold text-purple-700 bg-purple-100 px-2 py-0.5 rounded-full uppercase">
+        Not shown to driver
+      </span>
+    </div>
+    <textarea
+      name="notes"
+      value={formData.notes || ''}
+      onChange={handleChange}
+      className="w-full p-3 bg-white border-2 border-slate-300 rounded-xl text-sm font-medium min-h-[80px] outline-none focus:border-purple-500"
+      placeholder="Customer info, pricing notes, internal reminders..."
+    />
+  </div>
+
+  {/* ── DRIVER INSTRUCTIONS (external — copied to leg & shown to driver) ── */}
+  <div className="bg-indigo-50 p-4 rounded-xl border-2 border-indigo-200 shadow-sm">
+    <div className="flex justify-between items-center mb-2">
+      <h3 className="font-black text-xs uppercase tracking-widest flex items-center gap-1.5 text-slate-800">
+        <FileText className="w-4 h-4 text-indigo-600" /> Driver Instructions
+      </h3>
+      <div className="flex items-center gap-2">
+        <span className="text-[9px] font-bold text-indigo-700 bg-indigo-100 px-2 py-0.5 rounded-full uppercase">
+          Sent to driver
+        </span>
+        <button
+          type="button"
+          onClick={handleSmartNotes}
+          disabled={generatingNotes}
+          className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-100 text-indigo-800 rounded-lg text-[10px] font-black uppercase hover:bg-indigo-200 transition-colors"
+        >
+          {generatingNotes ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />} Generate
+        </button>
+      </div>
+    </div>
+    <textarea
+      name="driverNotes"
+      value={formData.driverNotes || ''}
+      onChange={handleChange}
+      className="w-full p-3 bg-white border-2 border-slate-300 rounded-xl text-sm font-medium min-h-[80px] outline-none focus:border-indigo-500"
+      placeholder="Appt #, gate info, safety instructions, what the driver needs to know..."
+    />
+  </div>
+
+</div>
+</div>
+
             
           )}
 
@@ -9912,14 +10049,16 @@ const handleSubmitLoad = useCallback(async (formData) => {
   chassisStartDate: formatDateForStorage(formData.chassisStartDate),
   chassisEndDate: formatDateForStorage(formData.chassisEndDate),
                 legs: (formData.legs || []).map(leg => {
-            const mainNotes = formData.notes ? formData.notes.trim() : '';
-            const legNotes = leg.notes ? leg.notes.trim() : '';
-            return {
-              ...leg,
-              notes: mainNotes || legNotes, // ✅ Copies main notes to the leg
-              legDate: formatDateForStorage(leg.legDate)
-            };
-          })
+  // ✅ Driver-facing notes come from driverNotes, NOT internal notes
+  const mainNotes = formData.driverNotes ? formData.driverNotes.trim() : '';
+  const legNotes = leg.notes ? leg.notes.trim() : '';
+  return {
+    ...leg,
+    // per-leg notes take priority; otherwise fall back to Driver Instructions
+    notes: legNotes || mainNotes,
+    legDate: formatDateForStorage(leg.legDate)
+  };
+})
         };
 
   // ===== PREPARE DATA FOR SAVING =====

@@ -478,10 +478,11 @@ const ContainerBoard = ({ companyId, setFeedback, onEdit }) => {
           )}
 
           {isExportView && (
-            <thead>
-              <tr className="sticky top-0 z-20 bg-slate-200 text-[10px] font-black text-slate-700 uppercase tracking-wider border-b-2 border-slate-300 shadow-sm">
-                <th className="px-2 py-2 border-r border-slate-300 w-[120px] bg-slate-200">Customer</th>
-                <th className="px-2 py-2 border-r border-slate-300 w-[80px] bg-slate-200">Booking #</th>
+  <thead>
+    <tr className="sticky top-0 z-20 bg-slate-200 text-[10px] font-black text-slate-700 uppercase tracking-wider border-b-2 border-slate-300 shadow-sm">
+      <th className="px-2 py-2 border-r border-slate-300 w-[120px] bg-slate-200">Customer</th>
+      <th className="px-2 py-2 border-r border-slate-300 w-[120px] bg-slate-200">Container #</th>
+      <th className="px-2 py-2 border-r border-slate-300 w-[80px] bg-slate-200">Booking #</th>
                 <th className="px-2 py-2 border-r border-slate-300 w-[120px] bg-slate-200">Release Location</th>
                 <th className="px-2 py-2 border-r border-slate-300 w-[50px] bg-slate-200">SSL</th>
                 <th className="px-2 py-2 border-r border-slate-300 w-[60px] text-center bg-slate-200">Size</th>
@@ -544,9 +545,10 @@ const ContainerBoard = ({ companyId, setFeedback, onEdit }) => {
                   )}
 
                   {isExportView && (
-                    <>
-                      <td className="px-2 py-2 border-r border-black/10 truncate" title={load.customerName}>{load.customerName || '—'}</td>
-                      <td className="px-2 py-2 border-r border-black/10 font-black truncate" title={load.bookingNo}>{load.bookingNo || '—'}</td>
+                      <>
+    <td className="px-2 py-2 border-r border-black/10 truncate" title={load.customerName}>{load.customerName || '—'}</td>
+    <td className="px-2 py-2 border-r border-black/10 font-black truncate" title={load.containerNo}>{load.containerNo || '—'}</td>
+    <td className="px-2 py-2 border-r border-black/10 font-black truncate" title={load.bookingNo}>{load.bookingNo || '—'}</td>
                       <td className="px-2 py-2 border-r border-black/10 truncate" title={load.releaseLocation || load.terminal}>{load.releaseLocation || load.terminal || '—'}</td>
                       <td className="px-2 py-2 border-r border-black/10 truncate">{load.shippingLine || '—'}</td>
                       <td className="px-2 py-2 border-r border-black/10 text-center">{load.size?.split(' ')[0] || '—'}</td>
@@ -585,7 +587,7 @@ const ContainerBoard = ({ companyId, setFeedback, onEdit }) => {
             
             {filteredContainers.length === 0 && (
               <tr>
-                <td colSpan={isImportView ? 12 : 15} className="px-4 py-12 text-center text-slate-400 font-bold italic bg-white">
+                <td colSpan={isImportView ? 12 : 16} className="px-4 py-12 text-center text-slate-400 font-bold italic bg-white">
                   No {boardView.replace('-', ' ')} containers found.
                 </td>
               </tr>

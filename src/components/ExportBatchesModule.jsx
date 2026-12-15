@@ -48,6 +48,30 @@ const getTodayStr = () => {
   return `${y}-${m}-${d}`;
 };
 
+// Dedupe batch-invoice snapshots. Matches by invoiceId, falling back to id then invoiceNumber.
+const dedupeInvoicesById = (invoiceList = []) => {
+  const seen = new Set();
+  const result = [];
+  for (const inv of invoiceList) {
+    if (!inv) continue;
+
+    // Build a composite key that catches duplicates regardless of whether
+    // they share a doc ID or just share the human-readable invoice number.
+    const idKey  = inv.invoiceId || inv.id;
+    const numKey = inv.invoiceNumber;
+
+    // If BOTH keys exist, check both — if either has been seen, skip.
+    if (idKey && seen.has(`id:${idKey}`)) continue;
+    if (numKey && seen.has(`num:${numKey}`)) continue;
+
+    if (idKey)  seen.add(`id:${idKey}`);
+    if (numKey) seen.add(`num:${numKey}`);
+
+    result.push(inv);
+  }
+  return result;
+};
+
 // ---------- QUICKBOOKS EXCEL ROW BUILDER ----------
 const buildQuickBooksRows = (invoices) => {
   const rows = [];
@@ -140,36 +164,58 @@ const ExportBatchesModule = ({
     return () => unsub();
   }, [companyId]);
 
-  // ---- Eligible invoices ----
+    // ---- Eligible invoices ----
   const eligibleInvoices = useMemo(() => {
-    const batchedIds = new Set();
+    // 1. Build set of ALL already-batched keys
+    const batchedKeys = new Set();
     batches.forEach(b => {
       (b.invoices || []).forEach(inv => {
-        if (inv.invoiceId) batchedIds.add(inv.invoiceId);
+        if (inv.invoiceId)     batchedKeys.add(`id:${inv.invoiceId}`);
+        if (inv.id)            batchedKeys.add(`id:${inv.id}`);
+        if (inv.invoiceNumber) batchedKeys.add(`num:${inv.invoiceNumber}`);
       });
     });
 
-    return invoices.filter(inv => {
-      if (batchedIds.has(inv.id)) return false;
+    // 2. Filter out already-batched and non-actionable invoices
+    const filtered = invoices.filter(inv => {
+      if (batchedKeys.has(`id:${inv.id}`)) return false;
+      if (inv.invoiceNumber && batchedKeys.has(`num:${inv.invoiceNumber}`)) return false;
 
-      // ✅ THE FIX: Only allow invoices that have been sent or paid. 
-      // Draft invoices are strictly BLOCKED from being batched.
       const status = (inv.status || 'Draft').toLowerCase();
       if (status === 'cancelled' || status === 'draft' || status === 'pending') {
         return false;
       }
-
       return true;
     });
+
+    // 3. Dedupe the filtered list by invoiceNumber (keeps the first occurrence)
+    return dedupeInvoicesById(filtered);
   }, [invoices, batches]);
 
   // ---- Create batch ----
   const handleCreateBatch = async (selectedInvoiceIds, batchDate, notes) => {
     if (!companyId || selectedInvoiceIds.length === 0) return;
 
-    const selectedInvoices = invoices.filter(inv => selectedInvoiceIds.includes(inv.id));
-    if (selectedInvoices.length === 0) {
+    const rawSelection = invoices.filter(inv => selectedInvoiceIds.includes(inv.id));
+    if (rawSelection.length === 0) {
       setFeedback?.('❌ No invoices selected');
+      return;
+    }
+
+    // ---- SAFETY: dedupe + re-check against the CURRENT batches snapshot ----
+    const selectedInvoices = dedupeInvoicesById(rawSelection);
+
+    const freshBatchedKeys = new Set();
+    batches.forEach(b => (b.invoices || []).forEach(inv => {
+      if (inv.invoiceId)     freshBatchedKeys.add(`id:${inv.invoiceId}`);
+      if (inv.invoiceNumber) freshBatchedKeys.add(`num:${inv.invoiceNumber}`);
+    }));
+    const conflicts = selectedInvoices.filter(inv =>
+      freshBatchedKeys.has(`id:${inv.id}`) ||
+      (inv.invoiceNumber && freshBatchedKeys.has(`num:${inv.invoiceNumber}`))
+    );
+    if (conflicts.length > 0) {
+      setFeedback?.(`❌ ${conflicts.length} invoice(s) are already in another batch. Close and reopen the dialog.`);
       return;
     }
 
@@ -266,7 +312,7 @@ const ExportBatchesModule = ({
     }
   };
 
-  // ---- 🆕 MERGE BATCHES ----
+  // ---- MERGE BATCHES ----
   const handleMergeBatch = async (sourceBatch) => {
     const targetBatchNumber = window.prompt(
       `Enter the Batch Number you want to merge batch ${sourceBatch.batchNumber} INTO:\n(e.g., 000001008)`
@@ -292,7 +338,10 @@ const ExportBatchesModule = ({
     try {
       setFeedback?.('⏳ Merging batches...');
 
-      const combinedInvoices = [...(targetBatch.invoices || []), ...(sourceBatch.invoices || [])];
+      const combinedInvoices = dedupeInvoicesById([
+        ...(targetBatch.invoices || []),
+        ...(sourceBatch.invoices || []),
+      ]);
       const newSubtotal = combinedInvoices.reduce((s, i) => s + safeFloat(i.subtotal), 0);
       const newTaxes = combinedInvoices.reduce((s, i) => s + safeFloat(i.taxes), 0);
       const newTotal = newSubtotal + newTaxes;
@@ -328,7 +377,7 @@ const ExportBatchesModule = ({
     }
   };
 
-  // ---- 🆕 MOVE SINGLE INVOICE ----
+  // ---- MOVE SINGLE INVOICE ----
   const handleMoveInvoice = async (sourceBatch, invoiceId) => {
     const targetBatchNumber = window.prompt(`Enter the Batch Number to move this invoice INTO:`);
     if (!targetBatchNumber) return;
@@ -342,11 +391,22 @@ const ExportBatchesModule = ({
 
     try {
       setFeedback?.('⏳ Moving invoice...');
-      
+
       const invoiceToMove = sourceBatch.invoices.find(i => i.invoiceId === invoiceId);
       if (!invoiceToMove) return;
 
-      const newTargetInvoices = [...(targetBatch.invoices || []), invoiceToMove];
+      const alreadyInTarget = (targetBatch.invoices || []).some(
+        i => i.invoiceId === invoiceToMove.invoiceId
+      );
+      if (alreadyInTarget) {
+        alert(`⚠️ Invoice #${invoiceToMove.invoiceNumber} is already in batch ${targetBatch.batchNumber}.`);
+        return;
+      }
+
+      const newTargetInvoices = dedupeInvoicesById([
+        ...(targetBatch.invoices || []),
+        invoiceToMove,
+      ]);
       const newTargetTotal = newTargetInvoices.reduce((s, i) => s + safeFloat(i.total), 0);
       await updateDoc(doc(db, 'companies', companyId, 'exportBatches', targetBatch.id), {
         invoices: newTargetInvoices,
@@ -390,7 +450,7 @@ const ExportBatchesModule = ({
       let updatedInvoices = [];
       let changed = false;
 
-      for (const invSnapshot of batch.invoices || []) {
+      for (const invSnapshot of dedupeInvoicesById(batch.invoices || [])) {
         if (!invSnapshot.invoiceId) {
            updatedInvoices.push(invSnapshot);
            continue;
@@ -500,7 +560,7 @@ const ExportBatchesModule = ({
   const handleSplitBatch = async (batch) => {
     if (!companyId || !batch) return;
 
-    const allInvoices = batch.invoices || [];
+    const allInvoices = dedupeInvoicesById(batch.invoices || []);
     const cadInvoices = allInvoices.filter(inv => (inv.currency || 'CAD') === 'CAD');
     const usdInvoices = allInvoices.filter(inv => inv.currency === 'USD');
 
@@ -615,9 +675,10 @@ const ExportBatchesModule = ({
     return currencies.size > 1;
   };
 
+
   if (loading) return <div className="flex justify-center p-12"><Loader2 className="w-8 h-8 animate-spin text-blue-600" /></div>;
 
-  return (
+   return (
     <div className="space-y-6 animate-in fade-in">
       {/* HEADER */}
       <div className="flex flex-wrap items-center justify-between gap-4">

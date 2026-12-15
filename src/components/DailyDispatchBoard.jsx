@@ -256,17 +256,29 @@ const getWorkType = (container, selectedDateStr) => {
     return WORK_TYPES.COMPLETED;
   }
 
-  const legs = container.legs || [];
+    const legs = container.legs || [];
   const selectedLegs = legs.filter(l => isSameDay(l.legDate, selectedDateStr));
 
-    // ✅ 1. CHECK IF DROPPED/DELIVERED FIRST (Before checking today's legs)
+  // ✅ NEW FIX 1: CHECK FOR ACTIVE LEGS TODAY FIRST!
+  // If we dispatched new legs for today to pull it from the customer, it is an ACTIVE DELIVERY.
+  if (selectedLegs.length > 0) {
+    const activeLeg = selectedLegs.find(l => 
+      l.status !== 'Completed' && l.status !== 'Delivered'
+    );
+    if (activeLeg) {
+      if (activeLeg.legType === 'prepull') return WORK_TYPES.PREPULL;
+      if (activeLeg.legType === 'termination') return WORK_TYPES.TERMINATION;
+      return WORK_TYPES.DELIVERY; // It has an active leg today, so it's an active delivery!
+    }
+  }
+
+  // ✅ 2. CHECK IF DROPPED/DELIVERED (Only if there are NO active legs today)
   const hasCompletedDropLeg = legs.some(
     leg => (leg.legType === 'delivery' || leg.legType === 'drop' || leg.legType === 'stopoff' || leg.legType === 'live') && 
             (leg.status === 'Completed' || leg.status === 'Delivered')
   );
 
-  // ✅ FIX: If it's explicitly dropped, it's pending followup, regardless of isInYard
-if (container.isDelivered || container.isDroppedAtCustomer || hasCompletedDropLeg) {
+  if (container.isDelivered || container.isDroppedAtCustomer || hasCompletedDropLeg) {
     const completedLegs = legs.filter(l => l.status === 'Completed' || l.status === 'Delivered');
     let deliveryDate = null;
     
@@ -294,17 +306,6 @@ if (container.isDelivered || container.isDroppedAtCustomer || hasCompletedDropLe
       } catch (e) {}
     }
     return WORK_TYPES.PENDING_FOLLOWUP;
-  }
-
-  // ✅ 2. Check for active deliveries 
-  if (selectedLegs.length > 0) {
-    const activeDelivery = selectedLegs.find(l => 
-      l.legType !== 'termination' && 
-      l.legType !== 'prepull' && 
-      l.status !== 'Completed' && 
-      l.status !== 'Delivered'
-    );
-    if (activeDelivery) return WORK_TYPES.DELIVERY;
   }
 
     // ✅ 3. Check the warning separately

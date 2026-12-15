@@ -1,23 +1,29 @@
 // components/ChassisModule.jsx
-
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import {
   Plus, Search, Trash2, Edit3, X, Anchor, Calendar, Hash, FileText,
-  CheckCircle, AlertCircle, Save, RefreshCw, MoreVertical, Filter,
-  Printer, Download, Truck, Wrench, Clock, MapPin, User
+  CheckCircle, AlertCircle, RefreshCw, Truck, Wrench, Clock,
+  Users, ChevronDown, ChevronUp, History
 } from 'lucide-react';
-import { collection, query, onSnapshot, addDoc, updateDoc, deleteDoc, doc, getDocs, where } from 'firebase/firestore';
+import {
+  collection, query, onSnapshot, addDoc, updateDoc, deleteDoc, doc, getDocs, where
+} from 'firebase/firestore';
 import { db } from '../firebase.js';
+
+// Active load statuses that block a dedicated chassis from being reused
+const ACTIVE_LOAD_STATUSES = ['Open', 'Dispatched', 'In Transit', 'Delivered', 'Ready for Billing'];
+
+const normalizeKey = (v) => String(v || '').trim().toLowerCase();
 
 const ChassisModule = ({ companyId, setFeedback, isAdmin, isDispatcher }) => {
   const [chassisList, setChassisList] = useState([]);
+  const [loadsList, setLoadsList] = useState([]);
   const [showAddModal, setShowAddModal] = useState(false);
   const [showEditModal, setShowEditModal] = useState(false);
   const [editingChassis, setEditingChassis] = useState(null);
   const [searchTerm, setSearchTerm] = useState('');
-  const [viewMode, setViewMode] = useState('all'); // 'all' | 'inactive' | 'outside'
-  
-  // ===== NEW FORM STATE =====
+  const [viewMode, setViewMode] = useState('all');
+
   const [formData, setFormData] = useState({
     name: '',
     type: '40ft',
@@ -47,23 +53,85 @@ const ChassisModule = ({ companyId, setFeedback, isAdmin, isDispatcher }) => {
     axleCount: '',
     lastServiceDate: '',
     nextServiceDate: '',
-    // ✅ NEW FIELD: Terminal chassis flag
     isTerminalChassis: false
   });
 
-  // Real-time listener
+  // ===== CHASSIS LISTENER =====
   useEffect(() => {
     if (!companyId) return;
     const q = query(collection(db, 'companies', companyId, 'chassis'));
     const unsubscribe = onSnapshot(q, (snapshot) => {
-      const chassis = snapshot.docs.map(doc => ({
-        id: doc.id,
-        ...doc.data()
-      }));
-      setChassisList(chassis);
+      setChassisList(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
     });
     return () => unsubscribe();
   }, [companyId]);
+
+  // ===== LOADS LISTENER (for live occupancy + history) =====
+  useEffect(() => {
+    if (!companyId) return;
+    const q = query(collection(db, 'companies', companyId, 'loads'));
+    const unsubscribe = onSnapshot(q, (snapshot) => {
+      setLoadsList(snapshot.docs.map(d => ({ id: d.id, ...d.data() })));
+    });
+    return () => unsubscribe();
+  }, [companyId]);
+
+  // ===== COMPUTE USAGE FOR A CHASSIS =====
+  const getChassisUsage = useCallback((chassisName) => {
+    const key = normalizeKey(chassisName);
+    if (!key) return { activeLoads: [], currentLoad: null, history: [], isOccupied: false };
+
+    const chassisLoads = loadsList.filter(l =>
+  normalizeKey(l.chassisNumber) === key &&
+  (l.chassisSource || 'Company') !== 'Terminal'
+);
+
+    const sorted = [...chassisLoads].sort((a, b) => {
+      const ta = new Date(a.updatedAt || a.createdAt || a.appointmentDate || 0).getTime();
+      const tb = new Date(b.updatedAt || b.createdAt || b.appointmentDate || 0).getTime();
+      return tb - ta;
+    });
+
+    const activeLoads = chassisLoads.filter(l => ACTIVE_LOAD_STATUSES.includes(l.status));
+
+    const history = sorted.slice(0, 10).map(load => {
+      const legs = load.legs || [];
+      const drivers = [...new Set(legs.map(leg => leg.driverName).filter(Boolean))].join(', ') || 'N/A';
+      const trucks = [...new Set(legs.map(leg => leg.truckNo).filter(Boolean))].join(', ') || 'N/A';
+      return {
+        id: load.id,
+        containerNo: load.containerNo || 'N/A',
+        workOrderNo: load.workOrderNo || 'N/A',
+        customerName: load.customerName || 'N/A',
+        driverName: drivers,
+        truckNo: trucks,
+        status: load.status || 'Open',
+        date: load.appointmentDate || (load.updatedAt ? String(load.updatedAt).split('T')[0] : ''),
+      };
+    });
+
+    const currentLoad = activeLoads[0] || null;
+    const currentDriver = currentLoad
+      ? ([...new Set((currentLoad.legs || []).map(l => l.driverName).filter(Boolean))].join(', ') || 'N/A')
+      : 'N/A';
+
+    return {
+      activeLoads,
+      currentLoad,
+      currentDriver,
+      history,
+      isOccupied: activeLoads.length > 0
+    };
+  }, [loadsList]);
+
+  // Usage map for all chassis
+  const usageByChassis = useMemo(() => {
+    const map = {};
+    chassisList.forEach(ch => {
+      map[ch.id] = getChassisUsage(ch.name);
+    });
+    return map;
+  }, [chassisList, getChassisUsage]);
 
   // ===== FILTER CHASSIS =====
   const filteredChassis = chassisList.filter(ch => {
@@ -72,82 +140,28 @@ const ChassisModule = ({ companyId, setFeedback, isAdmin, isDispatcher }) => {
                           ch.vin?.toLowerCase().includes(search) ||
                           ch.licensePlate?.toLowerCase().includes(search) ||
                           ch.type?.toLowerCase().includes(search);
-    
+
+    const usage = usageByChassis[ch.id];
     if (viewMode === 'inactive') return matchesSearch && ch.status === 'Inactive';
-    if (viewMode === 'outside') return matchesSearch && ch.location === 'Outside';
+    if (viewMode === 'outside') return matchesSearch && (usage?.isOccupied || ch.location === 'Outside');
+    if (viewMode === 'occupied') return matchesSearch && usage?.isOccupied;
     return matchesSearch;
   });
 
-  // ===== CHECK IF CHASSIS IS AVAILABLE =====
-  const isChassisAvailable = useCallback(async (chassisId, chassisName, excludeLoadId = null) => {
-    if (!companyId) return { available: false, reason: 'No company ID' };
-    
-    try {
-      // Find the chassis document
-      const chassisQuery = query(
-        collection(db, 'companies', companyId, 'chassis'),
-        where('name', '==', chassisName)
-      );
-      const chassisSnap = await getDocs(chassisQuery);
-      
-      if (chassisSnap.empty) {
-        return { available: false, reason: 'Chassis not found' };
-      }
-      
-      const chassisDoc = chassisSnap.docs[0];
-      const chassisData = chassisDoc.data();
-      
-      // ✅ TERMINAL CHASSIS: Always available (can be assigned to multiple containers)
-      if (chassisData.isTerminalChassis === true) {
-        return { available: true, reason: 'Terminal chassis - can be shared', isTerminal: true };
-      }
-      
-      // ✅ REGULAR CHASSIS: Check if already assigned to another active load
-      const loadsQuery = query(
-        collection(db, 'companies', companyId, 'loads'),
-        where('chassisNumber', '==', chassisName),
-        where('status', 'in', ['Open', 'Dispatched', 'In Transit', 'Delivered', 'Ready for Billing'])
-      );
-      const loadsSnap = await getDocs(loadsQuery);
-      
-      // If there's an active load using this chassis (and it's not the one we're editing)
-      for (const loadDoc of loadsSnap.docs) {
-        const loadId = loadDoc.id;
-        if (excludeLoadId && loadId === excludeLoadId) continue; // Skip the load being edited
-        
-        // This is a different active load using this chassis
-        const loadData = loadDoc.data();
-        return { 
-          available: false, 
-          reason: `Chassis is already assigned to ${loadData.workOrderNo || loadData.containerNo || 'another active load'}`,
-          loadId: loadId
-        };
-      }
-      
-      return { available: true, reason: 'Available' };
-    } catch (error) {
-      console.error('Error checking chassis availability:', error);
-      return { available: false, reason: 'Error checking availability' };
-    }
-  }, [companyId]);
-
-  // ===== SAVE CHASSIS =====
+  // ===== SAVE / UPDATE / DELETE / EDIT =====
   const handleSaveChassis = async (e) => {
     e.preventDefault();
     if (!formData.name.trim()) {
       setFeedback("❌ Chassis number is required");
       return;
     }
-    
     try {
-      const data = {
+      await addDoc(collection(db, 'companies', companyId, 'chassis'), {
         ...formData,
         companyId,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString()
-      };
-      
-      await addDoc(collection(db, 'companies', companyId, 'chassis'), data);
+      });
       setFeedback(`✅ Chassis ${formData.name} added successfully`);
       setShowAddModal(false);
       resetForm();
@@ -157,14 +171,11 @@ const ChassisModule = ({ companyId, setFeedback, isAdmin, isDispatcher }) => {
     }
   };
 
-  // ===== UPDATE CHASSIS =====
   const handleUpdateChassis = async (e) => {
     e.preventDefault();
     if (!editingChassis?.id) return;
-    
     try {
-      const chassisRef = doc(db, 'companies', companyId, 'chassis', editingChassis.id);
-      await updateDoc(chassisRef, {
+      await updateDoc(doc(db, 'companies', companyId, 'chassis', editingChassis.id), {
         ...formData,
         updatedAt: new Date().toISOString()
       });
@@ -178,7 +189,6 @@ const ChassisModule = ({ companyId, setFeedback, isAdmin, isDispatcher }) => {
     }
   };
 
-  // ===== DELETE CHASSIS =====
   const handleDeleteChassis = async (id) => {
     if (!window.confirm('Delete this chassis? This cannot be undone.')) return;
     try {
@@ -190,7 +200,6 @@ const ChassisModule = ({ companyId, setFeedback, isAdmin, isDispatcher }) => {
     }
   };
 
-  // ===== OPEN EDIT MODAL =====
   const openEditModal = (chassis) => {
     setEditingChassis(chassis);
     setFormData({
@@ -222,60 +231,48 @@ const ChassisModule = ({ companyId, setFeedback, isAdmin, isDispatcher }) => {
       axleCount: chassis.axleCount || '',
       lastServiceDate: chassis.lastServiceDate || '',
       nextServiceDate: chassis.nextServiceDate || '',
-      // ✅ TERMINAL CHASSIS FLAG
       isTerminalChassis: chassis.isTerminalChassis || false
     });
     setShowEditModal(true);
   };
 
-  // ===== RESET FORM =====
   const resetForm = () => {
     setFormData({
-      name: '',
-      type: '40ft',
-      vin: '',
-      year: '',
-      licensePlate: '',
-      tareWeight: '',
-      tareWeightType: 'lbs',
-      status: 'Active',
-      location: 'Inside',
-      moves: '',
-      lifeCycle: 'Active',
-      lastPreventiveMaintenance: '',
-      nextPreventiveMaintenance: '',
-      lastPreventiveMaintenance2: '',
-      nextPreventiveMaintenance2: '',
-      lastPreventiveMaintenance3: '',
-      nextPreventiveMaintenance3: '',
-      lastAnnualInspection: '',
-      nextAnnualInspection: '',
-      alignmentDate: '',
-      notes: '',
-      manufacturer: '',
-      model: '',
-      capacity: '',
-      tireSize: '',
-      axleCount: '',
-      lastServiceDate: '',
-      nextServiceDate: '',
+      name: '', type: '40ft', vin: '', year: '', licensePlate: '',
+      tareWeight: '', tareWeightType: 'lbs', status: 'Active', location: 'Inside',
+      moves: '', lifeCycle: 'Active',
+      lastPreventiveMaintenance: '', nextPreventiveMaintenance: '',
+      lastPreventiveMaintenance2: '', nextPreventiveMaintenance2: '',
+      lastPreventiveMaintenance3: '', nextPreventiveMaintenance3: '',
+      lastAnnualInspection: '', nextAnnualInspection: '', alignmentDate: '',
+      notes: '', manufacturer: '', model: '', capacity: '', tireSize: '',
+      axleCount: '', lastServiceDate: '', nextServiceDate: '',
       isTerminalChassis: false
     });
   };
 
-  // ===== STATS =====
-  const stats = {
-    total: chassisList.length,
-    active: chassisList.filter(c => c.status === 'Active').length,
-    inactive: chassisList.filter(c => c.status === 'Inactive').length,
-    inside: chassisList.filter(c => c.location === 'Inside').length,
-    outside: chassisList.filter(c => c.location === 'Outside').length,
-    terminal: chassisList.filter(c => c.isTerminalChassis === true).length
-  };
+  // ===== STATS (derived) =====
+  const stats = useMemo(() => {
+    let occupied = 0;
+    let inYard = 0;
+    chassisList.forEach(ch => {
+      const u = usageByChassis[ch.id];
+      if (u?.isOccupied) occupied++;
+      else if (ch.status === 'Active') inYard++;
+    });
+    return {
+      total: chassisList.length,
+      active: chassisList.filter(c => c.status === 'Active').length,
+      inactive: chassisList.filter(c => c.status === 'Inactive').length,
+      occupied,
+      inYard,
+      terminal: chassisList.filter(c => c.isTerminalChassis === true).length
+    };
+  }, [chassisList, usageByChassis]);
 
   return (
     <div className="space-y-6 animate-in fade-in">
-      {/* ===== STATS BAR ===== */}
+      {/* STATS */}
       <div className="grid grid-cols-2 md:grid-cols-6 gap-3">
         <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
           <div className="text-[10px] font-black text-slate-400 uppercase">Total Chassis</div>
@@ -290,12 +287,12 @@ const ChassisModule = ({ companyId, setFeedback, isAdmin, isDispatcher }) => {
           <div className="text-2xl font-black text-red-700">{stats.inactive}</div>
         </div>
         <div className="bg-blue-50 p-4 rounded-xl border border-blue-200 shadow-sm">
-          <div className="text-[10px] font-black text-blue-600 uppercase">Inside</div>
-          <div className="text-2xl font-black text-blue-700">{stats.inside}</div>
+          <div className="text-[10px] font-black text-blue-600 uppercase">In Yard</div>
+          <div className="text-2xl font-black text-blue-700">{stats.inYard}</div>
         </div>
         <div className="bg-amber-50 p-4 rounded-xl border border-amber-200 shadow-sm">
-          <div className="text-[10px] font-black text-amber-600 uppercase">Outside</div>
-          <div className="text-2xl font-black text-amber-700">{stats.outside}</div>
+          <div className="text-[10px] font-black text-amber-600 uppercase">Occupied</div>
+          <div className="text-2xl font-black text-amber-700">{stats.occupied}</div>
         </div>
         <div className="bg-purple-50 p-4 rounded-xl border border-purple-200 shadow-sm">
           <div className="text-[10px] font-black text-purple-600 uppercase">Terminal Chassis</div>
@@ -303,7 +300,7 @@ const ChassisModule = ({ companyId, setFeedback, isAdmin, isDispatcher }) => {
         </div>
       </div>
 
-      {/* ===== TOOLBAR ===== */}
+      {/* TOOLBAR */}
       <div className="flex flex-wrap items-center gap-4 bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
         <div className="relative flex-1 min-w-[200px]">
           <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
@@ -315,32 +312,24 @@ const ChassisModule = ({ companyId, setFeedback, isAdmin, isDispatcher }) => {
             className="w-full pl-10 pr-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-purple-500 transition-all"
           />
         </div>
-        
+
         <div className="flex gap-2">
-          <button
-            onClick={() => setViewMode('all')}
-            className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${
-              viewMode === 'all' ? 'bg-purple-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-            }`}
-          >
-            All
-          </button>
-          <button
-            onClick={() => setViewMode('inactive')}
-            className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${
-              viewMode === 'inactive' ? 'bg-red-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-            }`}
-          >
-            Inactive
-          </button>
-          <button
-            onClick={() => setViewMode('outside')}
-            className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${
-              viewMode === 'outside' ? 'bg-amber-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-            }`}
-          >
-            Outside
-          </button>
+          {[
+            { key: 'all', label: 'All', activeClass: 'bg-purple-600 text-white' },
+            { key: 'occupied', label: 'Occupied', activeClass: 'bg-amber-600 text-white' },
+            { key: 'outside', label: 'Outside', activeClass: 'bg-amber-600 text-white' },
+            { key: 'inactive', label: 'Inactive', activeClass: 'bg-red-600 text-white' }
+          ].map(tab => (
+            <button
+              key={tab.key}
+              onClick={() => setViewMode(tab.key)}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${
+                viewMode === tab.key ? tab.activeClass : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
         </div>
 
         <button
@@ -352,12 +341,13 @@ const ChassisModule = ({ companyId, setFeedback, isAdmin, isDispatcher }) => {
         </button>
       </div>
 
-      {/* ===== CHASSIS GRID ===== */}
+      {/* CHASSIS GRID */}
       <div className="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-4">
         {filteredChassis.map(chassis => (
           <ChassisCard
             key={chassis.id}
             chassis={chassis}
+            usage={usageByChassis[chassis.id]}
             onEdit={() => openEditModal(chassis)}
             onDelete={() => handleDeleteChassis(chassis.id)}
             isAdmin={isAdmin}
@@ -370,7 +360,6 @@ const ChassisModule = ({ companyId, setFeedback, isAdmin, isDispatcher }) => {
         )}
       </div>
 
-      {/* ===== ADD CHASSIS MODAL ===== */}
       {showAddModal && (
         <ChassisFormModal
           title="Add Chassis"
@@ -381,7 +370,6 @@ const ChassisModule = ({ companyId, setFeedback, isAdmin, isDispatcher }) => {
         />
       )}
 
-      {/* ===== EDIT CHASSIS MODAL ===== */}
       {showEditModal && (
         <ChassisFormModal
           title="Edit Chassis"
@@ -396,19 +384,25 @@ const ChassisModule = ({ companyId, setFeedback, isAdmin, isDispatcher }) => {
   );
 };
 
-// ===== CHASSIS CARD COMPONENT =====
-const ChassisCard = ({ chassis, onEdit, onDelete, isAdmin }) => {
-  const statusColor = chassis.status === 'Active' ? 'green' : 'red';
-  const locationColor = chassis.location === 'Inside' ? 'blue' : 'amber';
+// ===== CHASSIS CARD =====
+const ChassisCard = ({ chassis, usage, onEdit, onDelete, isAdmin }) => {
+  const [showHistory, setShowHistory] = useState(false);
+  const activeLoads = usage?.activeLoads || [];
+  const currentLoad = usage?.currentLoad;
+  const history = usage?.history || [];
+  const isOccupied = usage?.isOccupied;
+
+  const currentDriver = currentLoad
+    ? ([...new Set((currentLoad.legs || []).map(l => l.driverName).filter(Boolean))].join(', ') || 'N/A')
+    : 'N/A';
 
   return (
     <div className="bg-white rounded-2xl border border-slate-200 shadow-sm hover:shadow-md transition-all p-5 group">
       <div className="flex justify-between items-start mb-3">
-        <div>
-          <div className="flex items-center gap-2">
-            <Anchor className="w-5 h-5 text-purple-600" />
+        <div className="min-w-0">
+          <div className="flex items-center gap-2 flex-wrap">
+            <Anchor className="w-5 h-5 text-purple-600 flex-shrink-0" />
             <span className="font-black text-lg text-slate-900">{chassis.name || 'N/A'}</span>
-            {/* ✅ TERMINAL CHASSIS BADGE */}
             {chassis.isTerminalChassis && (
               <span className="text-[9px] font-black bg-purple-100 text-purple-700 px-2 py-0.5 rounded-full border border-purple-200 flex items-center gap-1">
                 <Users className="w-3 h-3" />
@@ -416,31 +410,35 @@ const ChassisCard = ({ chassis, onEdit, onDelete, isAdmin }) => {
               </span>
             )}
           </div>
-          <div className="flex items-center gap-2 mt-1">
+
+          <div className="flex items-center gap-2 mt-1 flex-wrap">
             <span className={`text-[10px] font-black px-2 py-0.5 rounded-full ${
-              chassis.status === 'Active' 
-                ? 'bg-green-100 text-green-700 border border-green-200' 
+              chassis.status === 'Active'
+                ? 'bg-green-100 text-green-700 border border-green-200'
                 : 'bg-red-100 text-red-700 border border-red-200'
             }`}>
               {chassis.status || 'Active'}
             </span>
-            <span className={`text-[10px] font-black px-2 py-0.5 rounded-full ${
-              chassis.location === 'Inside' 
-                ? 'bg-blue-100 text-blue-700 border border-blue-200' 
-                : 'bg-amber-100 text-amber-700 border border-amber-200'
-            }`}>
-              {chassis.location || 'Inside'}
-            </span>
-            <span className="text-[10px] font-bold text-slate-400">
-              {chassis.type || '40ft'}
-            </span>
-            {chassis.isTerminalChassis && (
-              <span className="text-[9px] font-bold text-purple-500 bg-purple-50 px-2 py-0.5 rounded-full border border-purple-200">
-                ♻️ Multi-Use
+
+            {/* ✅ DERIVED LIVE STATUS */}
+            {chassis.isTerminalChassis ? (
+              <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-purple-100 text-purple-700 border border-purple-200">
+                ♻️ Terminal Shared {activeLoads.length > 0 ? `(${activeLoads.length} in use)` : ''}
+              </span>
+            ) : isOccupied ? (
+              <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-200">
+                🚛 Occupied
+              </span>
+            ) : (
+              <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-blue-100 text-blue-700 border border-blue-200">
+                🏠 In Yard / Available
               </span>
             )}
+
+            <span className="text-[10px] font-bold text-slate-400">{chassis.type || '40ft'}</span>
           </div>
         </div>
+
         {isAdmin && (
           <div className="flex gap-1 opacity-0 group-hover:opacity-100 transition-all">
             <button onClick={onEdit} className="p-1.5 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors">
@@ -453,6 +451,37 @@ const ChassisCard = ({ chassis, onEdit, onDelete, isAdmin }) => {
         )}
       </div>
 
+      {/* CURRENT OCCUPANCY */}
+      {!chassis.isTerminalChassis && currentLoad && (
+        <div className="mb-3 p-2.5 rounded-xl bg-amber-50 border border-amber-200">
+          <div className="flex items-center gap-2 text-xs font-black text-amber-900">
+            <Truck className="w-4 h-4" />
+            <span>On Container: {currentLoad.containerNo || 'N/A'}</span>
+          </div>
+          <div className="text-[11px] font-bold text-amber-800 mt-1">
+            Driver: {currentDriver}
+          </div>
+          <div className="text-[10px] text-amber-700 mt-0.5">
+            WO: {currentLoad.workOrderNo || 'N/A'} • Status: {currentLoad.status || 'Open'}
+          </div>
+        </div>
+      )}
+
+      {chassis.isTerminalChassis && activeLoads.length > 0 && (
+        <div className="mb-3 p-2.5 rounded-xl bg-purple-50 border border-purple-200">
+          <div className="text-[10px] font-black text-purple-800 uppercase mb-1">Currently in use by:</div>
+          {activeLoads.map(l => {
+            const drv = [...new Set((l.legs || []).map(x => x.driverName).filter(Boolean))].join(', ') || 'N/A';
+            return (
+              <div key={l.id} className="text-[11px] font-bold text-purple-900">
+                • {l.containerNo || 'N/A'} — {drv}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* BASIC INFO */}
       <div className="grid grid-cols-2 gap-2 text-sm">
         {chassis.vin && (
           <div className="flex items-center gap-1 text-slate-600">
@@ -478,19 +507,9 @@ const ChassisCard = ({ chassis, onEdit, onDelete, isAdmin }) => {
         )}
       </div>
 
-      {/* ===== TERMINAL CHASSIS INFO ===== */}
-      {chassis.isTerminalChassis && (
-        <div className="mt-2 pt-2 border-t border-purple-100 bg-purple-50/50 p-2 rounded-lg">
-          <div className="flex items-center gap-2 text-[10px] text-purple-700 font-bold">
-            <Users className="w-3.5 h-3.5" />
-            <span>Terminal Chassis - Can be shared across multiple containers</span>
-          </div>
-        </div>
-      )}
-
-      {/* Maintenance indicators */}
+      {/* MAINTENANCE SUMMARY */}
       <div className="mt-3 pt-3 border-t border-slate-100">
-        <div className="flex gap-3 text-[10px] font-bold text-slate-400">
+        <div className="flex gap-3 text-[10px] font-bold text-slate-400 flex-wrap">
           {chassis.lastPreventiveMaintenance && (
             <div className="flex items-center gap-1">
               <Wrench className="w-3 h-3" />
@@ -500,7 +519,7 @@ const ChassisCard = ({ chassis, onEdit, onDelete, isAdmin }) => {
           {chassis.nextPreventiveMaintenance && (
             <div className="flex items-center gap-1">
               <Clock className="w-3 h-3" />
-              <span>Next: {new Date(chassis.nextPreventiveMaintenance).toLocaleDateString()}</span>
+              <span>Next PM: {new Date(chassis.nextPreventiveMaintenance).toLocaleDateString()}</span>
             </div>
           )}
         </div>
@@ -508,17 +527,57 @@ const ChassisCard = ({ chassis, onEdit, onDelete, isAdmin }) => {
           <div className="text-[10px] text-slate-400 mt-1 truncate">{chassis.notes}</div>
         )}
       </div>
+
+      {/* LAST 10 CONTAINERS HISTORY */}
+      <div className="mt-3 pt-3 border-t border-slate-100">
+        <button
+          type="button"
+          onClick={() => setShowHistory(v => !v)}
+          className="w-full flex items-center justify-between text-[11px] font-black text-slate-600 hover:text-purple-700"
+        >
+          <span className="flex items-center gap-1.5">
+            <History className="w-3.5 h-3.5" />
+            Last 10 Containers ({history.length})
+          </span>
+          {showHistory ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+        </button>
+
+        {showHistory && (
+          <div className="mt-2 space-y-1 max-h-64 overflow-y-auto">
+            {history.length === 0 ? (
+              <div className="text-[10px] text-slate-400 italic py-2">No container history yet.</div>
+            ) : (
+              history.map((h, idx) => (
+                <div key={h.id || idx} className="p-2 rounded-lg bg-slate-50 border border-slate-200">
+                  <div className="flex justify-between items-center gap-2">
+                    <span className="text-[11px] font-black text-slate-800">{h.containerNo}</span>
+                    <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-slate-200 text-slate-700">
+                      {h.status}
+                    </span>
+                  </div>
+                  <div className="text-[10px] text-slate-500 mt-0.5">
+                    WO: {h.workOrderNo} • Driver: {h.driverName}
+                  </div>
+                  <div className="text-[9px] text-slate-400">
+                    {h.date || 'No date'} {h.customerName && h.customerName !== 'N/A' ? `• ${h.customerName}` : ''}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+      </div>
     </div>
   );
 };
 
-// ===== CHASSIS FORM MODAL =====
+// ===== CHASSIS FORM MODAL (mostly unchanged + helper text) =====
 const ChassisFormModal = ({ title, formData, setFormData, onSave, onCancel, isEdit }) => {
   const handleChange = (e) => {
     const { name, value, type, checked } = e.target;
-    setFormData(prev => ({ 
-      ...prev, 
-      [name]: type === 'checkbox' ? checked : value 
+    setFormData(prev => ({
+      ...prev,
+      [name]: type === 'checkbox' ? checked : value
     }));
   };
 
@@ -529,33 +588,23 @@ const ChassisFormModal = ({ title, formData, setFormData, onSave, onCancel, isEd
         <div className="p-6 border-b border-slate-100 flex justify-between items-center bg-slate-50/50">
           <div className="flex items-center gap-3">
             <div className="bg-purple-600 p-2 rounded-xl text-white"><Anchor className="w-5 h-5" /></div>
-            <div><h2 className="font-black text-slate-900 text-lg">{title}</h2></div>
+            <h2 className="font-black text-slate-900 text-lg">{title}</h2>
           </div>
           <button onClick={onCancel} className="p-2 hover:bg-slate-200 rounded-lg transition-colors"><X className="w-5 h-5" /></button>
         </div>
 
         <form onSubmit={onSave} className="p-6 overflow-y-auto space-y-6">
-          {/* BASIC INFO */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div>
               <label className="text-[10px] font-black text-slate-500 uppercase">Chassis Number *</label>
-              <input
-                name="name"
-                value={formData.name}
-                onChange={handleChange}
+              <input name="name" value={formData.name} onChange={handleChange}
                 className="w-full px-4 py-2.5 border rounded-xl text-sm font-bold outline-none focus:ring-2 focus:ring-purple-200"
-                placeholder="e.g., CH-12345"
-                required
-              />
+                placeholder="e.g., CH-12345" required />
             </div>
             <div>
               <label className="text-[10px] font-black text-slate-500 uppercase">Type</label>
-              <select
-                name="type"
-                value={formData.type}
-                onChange={handleChange}
-                className="w-full px-4 py-2.5 border rounded-xl text-sm font-bold outline-none focus:ring-2 focus:ring-purple-200 bg-white"
-              >
+              <select name="type" value={formData.type} onChange={handleChange}
+                className="w-full px-4 py-2.5 border rounded-xl text-sm font-bold outline-none focus:ring-2 focus:ring-purple-200 bg-white">
                 <option value="20ft">20ft</option>
                 <option value="40ft">40ft</option>
                 <option value="45ft">45ft</option>
@@ -565,12 +614,8 @@ const ChassisFormModal = ({ title, formData, setFormData, onSave, onCancel, isEd
             </div>
             <div>
               <label className="text-[10px] font-black text-slate-500 uppercase">Status</label>
-              <select
-                name="status"
-                value={formData.status}
-                onChange={handleChange}
-                className="w-full px-4 py-2.5 border rounded-xl text-sm font-bold outline-none focus:ring-2 focus:ring-purple-200 bg-white"
-              >
+              <select name="status" value={formData.status} onChange={handleChange}
+                className="w-full px-4 py-2.5 border rounded-xl text-sm font-bold outline-none focus:ring-2 focus:ring-purple-200 bg-white">
                 <option value="Active">Active</option>
                 <option value="Inactive">Inactive</option>
               </select>
@@ -579,25 +624,20 @@ const ChassisFormModal = ({ title, formData, setFormData, onSave, onCancel, isEd
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
-              <label className="text-[10px] font-black text-slate-500 uppercase">Location</label>
-              <select
-                name="location"
-                value={formData.location}
-                onChange={handleChange}
-                className="w-full px-4 py-2.5 border rounded-xl text-sm font-bold outline-none focus:ring-2 focus:ring-purple-200 bg-white"
-              >
-                <option value="Inside">Inside</option>
-                <option value="Outside">Outside</option>
+              <label className="text-[10px] font-black text-slate-500 uppercase">Yard Location</label>
+              <select name="location" value={formData.location} onChange={handleChange}
+                className="w-full px-4 py-2.5 border rounded-xl text-sm font-bold outline-none focus:ring-2 focus:ring-purple-200 bg-white">
+                <option value="Inside">Inside (in your yard)</option>
+                <option value="Outside">Outside (terminal / customer / on road)</option>
               </select>
+              <p className="text-[9px] text-slate-400 mt-1">
+                Live “In Yard / Occupied” status is automatic based on active loads; this is a manual fallback.
+              </p>
             </div>
             <div>
               <label className="text-[10px] font-black text-slate-500 uppercase">Life Cycle</label>
-              <select
-                name="lifeCycle"
-                value={formData.lifeCycle}
-                onChange={handleChange}
-                className="w-full px-4 py-2.5 border rounded-xl text-sm font-bold outline-none focus:ring-2 focus:ring-purple-200 bg-white"
-              >
+              <select name="lifeCycle" value={formData.lifeCycle} onChange={handleChange}
+                className="w-full px-4 py-2.5 border rounded-xl text-sm font-bold outline-none focus:ring-2 focus:ring-purple-200 bg-white">
                 <option value="Active">Active</option>
                 <option value="Retired">Retired</option>
                 <option value="Under Maintenance">Under Maintenance</option>
@@ -605,17 +645,11 @@ const ChassisFormModal = ({ title, formData, setFormData, onSave, onCancel, isEd
             </div>
           </div>
 
-          {/* ✅ TERMINAL CHASSIS TOGGLE */}
+          {/* Terminal chassis toggle */}
           <div className="bg-purple-50 p-4 rounded-xl border-2 border-purple-200">
             <div className="flex items-center gap-3">
               <label className="relative inline-flex items-center cursor-pointer">
-                <input
-                  type="checkbox"
-                  name="isTerminalChassis"
-                  checked={formData.isTerminalChassis}
-                  onChange={handleChange}
-                  className="sr-only peer"
-                />
+                <input type="checkbox" name="isTerminalChassis" checked={formData.isTerminalChassis} onChange={handleChange} className="sr-only peer" />
                 <div className="w-11 h-6 bg-slate-200 peer-focus:ring-4 peer-focus:ring-purple-300 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-0.5 after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-purple-600"></div>
               </label>
               <div>
@@ -626,334 +660,154 @@ const ChassisFormModal = ({ title, formData, setFormData, onSave, onCancel, isEd
                   </span>
                 </div>
                 <p className="text-[10px] text-slate-500 mt-0.5">
-                  {formData.isTerminalChassis 
-                    ? 'Can be assigned to multiple containers simultaneously (e.g., terminal-owned chassis)' 
-                    : 'Dedicated to one container at a time (e.g., company-owned chassis)'}
+                  {formData.isTerminalChassis
+                    ? 'Can be assigned to multiple containers at the same time.'
+                    : 'Dedicated to one container at a time.'}
                 </p>
               </div>
             </div>
           </div>
 
-          {/* VEHICLE IDENTIFICATION */}
+          {/* VIN etc unchanged... */}
           <div className="border-t border-slate-200 pt-4">
             <h3 className="font-black text-xs uppercase tracking-widest text-slate-600 mb-4">Vehicle Identification</h3>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               <div>
-                <label className="text-[10px] font-black text-slate-500 uppercase flex items-center gap-2">
-                  VIN
-                  {formData.vin && (
-                    <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded-full ${
-                      formData.vin.length === 17 
-                        ? 'bg-green-100 text-green-700' 
-                        : 'bg-yellow-100 text-yellow-700'
-                    }`}>
-                      {formData.vin.length}/17
-                    </span>
-                  )}
-                </label>
-                <div className="relative">
-                  <input
-                    name="vin"
-                    value={formData.vin}
-                    onChange={handleChange}
-                    maxLength={17}
-                    className="w-full px-4 py-2.5 border rounded-xl text-sm font-mono uppercase outline-none focus:ring-2 focus:ring-purple-200 transition-all"
-                    placeholder="17-CHARACTER VIN"
-                  />
-                  {formData.vin && (
-                    <div className="absolute right-3 top-1/2 -translate-y-1/2">
-                      {formData.vin.length === 17 ? (
-                        <CheckCircle className="w-4 h-4 text-green-500" />
-                      ) : (
-                        <AlertCircle className="w-4 h-4 text-yellow-500" />
-                      )}
-                    </div>
-                  )}
-                </div>
+                <label className="text-[10px] font-black text-slate-500 uppercase">VIN</label>
+                <input name="vin" value={formData.vin} onChange={handleChange} maxLength={17}
+                  className="w-full px-4 py-2.5 border rounded-xl text-sm font-mono uppercase outline-none focus:ring-2 focus:ring-purple-200"
+                  placeholder="17-CHARACTER VIN" />
               </div>
               <div>
                 <label className="text-[10px] font-black text-slate-500 uppercase">Year</label>
-                <input
-                  name="year"
-                  value={formData.year}
-                  onChange={handleChange}
+                <input name="year" value={formData.year} onChange={handleChange}
                   className="w-full px-4 py-2.5 border rounded-xl text-sm font-bold outline-none focus:ring-2 focus:ring-purple-200"
-                  placeholder="e.g., 2005"
-                />
+                  placeholder="e.g., 2005" />
               </div>
               <div>
                 <label className="text-[10px] font-black text-slate-500 uppercase">License Plate</label>
-                <input
-                  name="licensePlate"
-                  value={formData.licensePlate}
-                  onChange={handleChange}
+                <input name="licensePlate" value={formData.licensePlate} onChange={handleChange}
                   className="w-full px-4 py-2.5 border rounded-xl text-sm font-bold outline-none focus:ring-2 focus:ring-purple-200"
-                  placeholder="Plate number"
-                />
+                  placeholder="Plate number" />
               </div>
             </div>
           </div>
 
-          {/* WEIGHT & SPECS - Keep existing code */}
+          {/* Weight & Moves */}
           <div className="border-t border-slate-200 pt-4">
             <h3 className="font-black text-xs uppercase tracking-widest text-slate-600 mb-4">Weight & Specifications</h3>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div className="space-y-2">
                 <label className="text-[10px] font-black text-slate-500 uppercase">Tare Weight</label>
                 <div className="flex gap-2">
-                  <div className="relative flex-1">
-                    <input
-                      name="tareWeight"
-                      type="number"
-                      value={formData.tareWeight}
-                      onChange={handleChange}
-                      className="w-full px-4 py-2.5 border rounded-xl text-sm font-bold outline-none focus:ring-2 focus:ring-purple-200 transition-all"
-                      placeholder="Weight"
-                    />
-                    {formData.tareWeight && (
-                      <div className="absolute right-2 top-1/2 -translate-y-1/2 bg-purple-50 px-2 py-0.5 rounded-lg">
-                        <span className="text-[10px] font-black text-purple-600">
-                          {formData.tareWeightType === 'kg' ? 'kg' : 'lbs'}
-                        </span>
-                      </div>
-                    )}
+                  <input name="tareWeight" type="number" value={formData.tareWeight} onChange={handleChange}
+                    className="w-full px-4 py-2.5 border rounded-xl text-sm font-bold outline-none focus:ring-2 focus:ring-purple-200"
+                    placeholder="Weight" />
+                  <div className="flex rounded-xl border border-slate-200 overflow-hidden bg-white">
+                    <button type="button"
+                      className={`px-3 py-2 text-xs font-bold ${formData.tareWeightType === 'lbs' ? 'bg-purple-600 text-white' : 'bg-white text-slate-600'}`}
+                      onClick={() => setFormData(prev => ({ ...prev, tareWeightType: 'lbs' }))}>lbs</button>
+                    <button type="button"
+                      className={`px-3 py-2 text-xs font-bold ${formData.tareWeightType === 'kg' ? 'bg-purple-600 text-white' : 'bg-white text-slate-600'}`}
+                      onClick={() => setFormData(prev => ({ ...prev, tareWeightType: 'kg' }))}>kg</button>
                   </div>
-                  <div className="flex rounded-xl border border-slate-200 overflow-hidden bg-white shadow-sm">
-                    <button
-                      type="button"
-                      className={`px-3 py-2 text-xs font-bold transition-all ${
-                        formData.tareWeightType === 'lbs'
-                          ? 'bg-purple-600 text-white shadow-lg shadow-purple-200'
-                          : 'bg-white text-slate-600 hover:bg-slate-50'
-                      }`}
-                      onClick={() => setFormData(prev => ({ ...prev, tareWeightType: 'lbs' }))}
-                    >
-                      lbs
-                    </button>
-                    <button
-                      type="button"
-                      className={`px-3 py-2 text-xs font-bold transition-all ${
-                        formData.tareWeightType === 'kg'
-                          ? 'bg-purple-600 text-white shadow-lg shadow-purple-200'
-                          : 'bg-white text-slate-600 hover:bg-slate-50'
-                      }`}
-                      onClick={() => setFormData(prev => ({ ...prev, tareWeightType: 'kg' }))}
-                    >
-                      kg
-                    </button>
-                  </div>
-                </div>
-                {/* Quick Weight Presets */}
-                <div className="grid grid-cols-3 gap-1">
-                  {['5000', '8000', '10000'].map(preset => (
-                    <button
-                      key={preset}
-                      type="button"
-                      onClick={() => setFormData(prev => ({ ...prev, tareWeight: preset }))}
-                      className={`text-[9px] font-bold py-1 rounded-lg border transition-all ${
-                        formData.tareWeight === preset
-                          ? 'bg-purple-600 text-white border-purple-600'
-                          : 'bg-slate-50 text-slate-500 border-slate-200 hover:border-purple-300 hover:text-purple-600'
-                      }`}
-                    >
-                      {parseInt(preset).toLocaleString()} {formData.tareWeightType}
-                    </button>
-                  ))}
                 </div>
               </div>
               <div>
                 <label className="text-[10px] font-black text-slate-500 uppercase">Moves</label>
-                <input
-                  name="moves"
-                  type="number"
-                  value={formData.moves}
-                  onChange={handleChange}
+                <input name="moves" type="number" value={formData.moves} onChange={handleChange}
                   className="w-full px-4 py-2.5 border rounded-xl text-sm font-bold outline-none focus:ring-2 focus:ring-purple-200"
-                  placeholder="Number of moves"
-                />
+                  placeholder="Number of moves" />
               </div>
             </div>
           </div>
 
-          {/* PREVENTIVE MAINTENANCE - Keep existing code */}
+          {/* Preventive Maintenance section with helper text */}
           <div className="border-t border-slate-200 pt-4">
-            <h3 className="font-black text-xs uppercase tracking-widest text-slate-600 mb-4">Preventive Maintenance</h3>
+            <div className="flex items-center justify-between mb-2">
+              <h3 className="font-black text-xs uppercase tracking-widest text-slate-600">Preventive Maintenance (PM)</h3>
+            </div>
+            <p className="text-[10px] text-slate-400 mb-3">
+              PM = scheduled safety/service inspections. Use PM #1/#2/#3 for different cycles (e.g., 6-month, annual, etc.). Leave blank if not used.
+            </p>
             <div className="space-y-3">
               {[
-                { 
-                  number: '1', 
-                  last: 'lastPreventiveMaintenance', 
-                  next: 'nextPreventiveMaintenance',
-                  color: 'blue' 
-                },
-                { 
-                  number: '2', 
-                  last: 'lastPreventiveMaintenance2', 
-                  next: 'nextPreventiveMaintenance2',
-                  color: 'amber' 
-                },
-                { 
-                  number: '3', 
-                  last: 'lastPreventiveMaintenance3', 
-                  next: 'nextPreventiveMaintenance3',
-                  color: 'green' 
-                }
-              ].map((pm) => {
-                const lastDate = formData[pm.last];
-                const nextDate = formData[pm.next];
+                { number: '1', last: 'lastPreventiveMaintenance', next: 'nextPreventiveMaintenance' },
+                { number: '2', last: 'lastPreventiveMaintenance2', next: 'nextPreventiveMaintenance2' },
+                { number: '3', last: 'lastPreventiveMaintenance3', next: 'nextPreventiveMaintenance3' }
+              ].map(pm => {
+                const lastDate = formData[pm.last] || '';
+                const nextDate = formData[pm.next] || '';
                 const isOverdue = nextDate && new Date(nextDate) < new Date();
-                const isUpcoming = nextDate && !isOverdue && 
-                  (new Date(nextDate) - new Date()) < (30 * 24 * 60 * 60 * 1000);
-                
+                const isUpcoming = nextDate && !isOverdue && (new Date(nextDate) - new Date()) < (30 * 24 * 60 * 60 * 1000);
                 return (
-                  <div key={pm.number} className={`p-4 rounded-xl border transition-all ${
-                    isOverdue 
-                      ? 'bg-red-50 border-red-200' 
-                      : isUpcoming
-                      ? 'bg-yellow-50 border-yellow-200'
-                      : 'bg-slate-50 border-slate-200'
+                  <div key={pm.number} className={`p-4 rounded-xl border ${
+                    isOverdue ? 'bg-red-50 border-red-200' : isUpcoming ? 'bg-yellow-50 border-yellow-200' : 'bg-slate-50 border-slate-200'
                   }`}>
-                    <div className="flex items-center justify-between mb-3">
-                      <div className="flex items-center gap-2">
-                        <div className={`w-8 h-8 rounded-lg flex items-center justify-center ${
-                          isOverdue 
-                            ? 'bg-red-600 text-white' 
-                            : isUpcoming
-                            ? 'bg-yellow-600 text-white'
-                            : 'bg-purple-600 text-white'
-                        }`}>
-                          <span className="text-xs font-black">{pm.number}</span>
-                        </div>
-                        <span className="font-black text-sm text-slate-700">PM #{pm.number}</span>
-                      </div>
+                    <div className="flex items-center justify-between mb-2">
+                      <span className="font-black text-sm text-slate-700">PM #{pm.number}</span>
                       {nextDate && (
                         <span className={`text-[10px] font-black px-2 py-1 rounded-full ${
-                          isOverdue 
-                            ? 'bg-red-100 text-red-700' 
-                            : isUpcoming
-                            ? 'bg-yellow-100 text-yellow-700'
-                            : 'bg-green-100 text-green-700'
+                          isOverdue ? 'bg-red-100 text-red-700' : isUpcoming ? 'bg-yellow-100 text-yellow-700' : 'bg-green-100 text-green-700'
                         }`}>
-                          {isOverdue 
-                            ? '⚠️ Overdue' 
-                            : isUpcoming 
-                            ? '⏰ Due Soon' 
-                            : '✅ On Track'}
+                          {isOverdue ? '⚠️ Overdue' : isUpcoming ? '⏰ Due Soon' : '✅ On Track'}
                         </span>
                       )}
                     </div>
-                    
                     <div className="grid grid-cols-2 gap-3">
                       <div>
                         <label className="text-[9px] font-black text-slate-400 uppercase">Last PM</label>
-                        <input
-                          type="date"
-                          name={pm.last}
-                          value={lastDate}
-                          onChange={handleChange}
-                          className="w-full px-3 py-2 border rounded-lg text-xs font-bold outline-none focus:ring-2 focus:ring-purple-200 bg-white mt-1"
-                        />
+                        <input type="date" name={pm.last} value={lastDate} onChange={handleChange}
+                          className="w-full px-3 py-2 border rounded-lg text-xs font-bold outline-none focus:ring-2 focus:ring-purple-200 bg-white mt-1" />
                       </div>
                       <div>
                         <label className="text-[9px] font-black text-slate-400 uppercase">Next PM</label>
-                        <input
-                          type="date"
-                          name={pm.next}
-                          value={nextDate}
-                          onChange={handleChange}
-                          className="w-full px-3 py-2 border rounded-lg text-xs font-bold outline-none focus:ring-2 focus:ring-purple-200 bg-white mt-1"
-                        />
+                        <input type="date" name={pm.next} value={nextDate} onChange={handleChange}
+                          className="w-full px-3 py-2 border rounded-lg text-xs font-bold outline-none focus:ring-2 focus:ring-purple-200 bg-white mt-1" />
                       </div>
                     </div>
-                    
-                    {/* Days remaining indicator */}
-                    {nextDate && !isOverdue && (
-                      <div className="mt-2 pt-2 border-t border-slate-200/50">
-                        <div className="flex items-center justify-between text-[9px]">
-                          <span className="font-bold text-slate-400">Days remaining:</span>
-                          <span className={`font-black ${isUpcoming ? 'text-yellow-600' : 'text-green-600'}`}>
-                            {Math.ceil((new Date(nextDate) - new Date()) / (1000 * 60 * 60 * 24))} days
-                          </span>
-                        </div>
-                      </div>
-                    )}
                   </div>
                 );
               })}
             </div>
           </div>
 
-          {/* ANNUAL INSPECTION & ALIGNMENT - Keep existing code */}
+          {/* Annual inspection & alignment unchanged */}
           <div className="border-t border-slate-200 pt-4">
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               <div>
                 <label className="text-[10px] font-black text-slate-500 uppercase">Last Annual Inspection</label>
-                <input
-                  type="date"
-                  name="lastAnnualInspection"
-                  value={formData.lastAnnualInspection}
-                  onChange={handleChange}
-                  className="w-full px-4 py-2.5 border rounded-xl text-sm font-bold outline-none focus:ring-2 focus:ring-purple-200 bg-white"
-                />
+                <input type="date" name="lastAnnualInspection" value={formData.lastAnnualInspection || ''} onChange={handleChange}
+                  className="w-full px-4 py-2.5 border rounded-xl text-sm font-bold outline-none focus:ring-2 focus:ring-purple-200 bg-white" />
               </div>
               <div>
                 <label className="text-[10px] font-black text-slate-500 uppercase">Next Annual Inspection</label>
-                <input
-                  type="date"
-                  name="nextAnnualInspection"
-                  value={formData.nextAnnualInspection}
-                  onChange={handleChange}
-                  className="w-full px-4 py-2.5 border rounded-xl text-sm font-bold outline-none focus:ring-2 focus:ring-purple-200 bg-white"
-                />
+                <input type="date" name="nextAnnualInspection" value={formData.nextAnnualInspection || ''} onChange={handleChange}
+                  className="w-full px-4 py-2.5 border rounded-xl text-sm font-bold outline-none focus:ring-2 focus:ring-purple-200 bg-white" />
               </div>
               <div>
                 <label className="text-[10px] font-black text-slate-500 uppercase">Alignment Date</label>
-                <input
-                  type="date"
-                  name="alignmentDate"
-                  value={formData.alignmentDate}
-                  onChange={handleChange}
-                  className="w-full px-4 py-2.5 border rounded-xl text-sm font-bold outline-none focus:ring-2 focus:ring-purple-200 bg-white"
-                />
+                <input type="date" name="alignmentDate" value={formData.alignmentDate || ''} onChange={handleChange}
+                  className="w-full px-4 py-2.5 border rounded-xl text-sm font-bold outline-none focus:ring-2 focus:ring-purple-200 bg-white" />
               </div>
             </div>
           </div>
 
-          {/* NOTES - Keep existing code */}
+          {/* Notes */}
           <div className="border-t border-slate-200 pt-4">
-            <div>
-              <label className="text-[10px] font-black text-slate-500 uppercase flex items-center gap-2">
-                Notes
-                {formData.notes && (
-                  <span className="text-[9px] font-bold text-slate-400">
-                    {formData.notes.length}/500
-                  </span>
-                )}
-              </label>
-              <textarea
-                name="notes"
-                value={formData.notes}
-                onChange={handleChange}
-                maxLength={500}
-                className="w-full px-4 py-2.5 border rounded-xl text-sm outline-none focus:ring-2 focus:ring-purple-200 min-h-[60px] resize-none"
-                placeholder="Additional notes about this chassis..."
-              />
-            </div>
+            <label className="text-[10px] font-black text-slate-500 uppercase">Notes</label>
+            <textarea name="notes" value={formData.notes || ''} onChange={handleChange} maxLength={500}
+              className="w-full px-4 py-2.5 border rounded-xl text-sm outline-none focus:ring-2 focus:ring-purple-200 min-h-[60px] resize-none"
+              placeholder="Additional notes about this chassis..." />
           </div>
 
-          {/* BUTTONS */}
           <div className="flex gap-3 pt-4 border-t border-slate-100">
-            <button
-              type="button"
-              onClick={onCancel}
-              className="flex-1 py-3 border-2 border-slate-200 rounded-xl font-bold text-slate-500 hover:bg-slate-50 transition-colors"
-            >
+            <button type="button" onClick={onCancel}
+              className="flex-1 py-3 border-2 border-slate-200 rounded-xl font-bold text-slate-500 hover:bg-slate-50 transition-colors">
               Cancel
             </button>
-            <button
-              type="submit"
-              className="flex-[2] py-3 bg-purple-600 text-white rounded-xl font-bold hover:bg-purple-700 transition-colors shadow-lg shadow-purple-200"
-            >
+            <button type="submit"
+              className="flex-[2] py-3 bg-purple-600 text-white rounded-xl font-bold hover:bg-purple-700 transition-colors shadow-lg shadow-purple-200">
               {isEdit ? 'Update Chassis' : 'Save Chassis'}
             </button>
           </div>
